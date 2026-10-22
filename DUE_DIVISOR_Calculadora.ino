@@ -3,9 +3,8 @@
 #include <MCUFRIEND_kbv.h>
 #include <TouchScreen.h>
 #include <DueFlashStorage.h>
-#include <AccelStepper.h>
-#include <DueTimer.h>
 #include "iconos.h"
+#include "nucleo.h"   // ISR de la regla + generador de pasos (todo el tiempo real)
 
 #define MINPRESSURE 200
 #define MAXPRESSURE 1000
@@ -41,15 +40,10 @@ DueFlashStorage dueFlashStorage;
 // Configuración de parámetros
 float gradosPorMM = 1.00;
 float gradosPorPulsacion = 1.00;
-volatile bool syncActive = false;
 float gradosActuales = 0.0;
 float mmActuales = 0.0;
-long encoderReferencia = 0;
-long pasosReferencia = 0;
-volatile long encoderCount = 0;
 
-float velocidadMotor = 400.0;  // Valor inicial deseado (ejemplo: 100 rpm)
-volatile uint32_t velocidadPeriodoMinima = 375;  // tiempo entre pasos en µs que son unas 400rpms (ENTERO: la ISR lo compara)
+float velocidadMotor = 400.0;  // rpm del motor a velocidad máxima
 
 // Encoder
 #define ENCODER_A 27
@@ -62,49 +56,17 @@ volatile uint32_t velocidadPeriodoMinima = 375;  // tiempo entre pasos en µs qu
 // Ajusta si tu driver considera RIGHT con LOW:
 const uint8_t DIR_LEVEL_RIGHT = HIGH;
 
-AccelStepper motor(AccelStepper::DRIVER, STEP_PIN, DIR_PIN);
 float microstepping = 2;
 const int pasosPorVuelta = 200;
 float reduction = 40; //El de Abraham es 40 y el mio es 90
 float gradosPorPaso = 360.0 / (pasosPorVuelta * microstepping * reduction);
-
-volatile long pasosPendientes = 0;   // pasos totales a dar
-volatile long pasosDados = 0;        // pasos ya dados
-volatile bool syncDirection = true;  // true = adelante, false = atrás
-volatile long syncOffsetSteps = 0;   // offset interno para SYNC
-
-volatile long pasosFisicosAcum = 0;   // ya lo usas si cambiaste el DRO a “físico”
-volatile long pasosRefFisico   = 0;   // CERO del DRO físico
-
-// --- Objetivo SYNC en tiempo real: lo actualiza la ISR de la regla en cada pulso ---
-// pasos por pulso = kEnt + kFrac/2^32 (punto fijo). Por pulso: una suma de 32 bits + acarreo.
-volatile uint32_t kEnt     = 0;
-volatile uint32_t kFrac    = 0;
-volatile uint32_t syncFrac = 0x80000000UL;   // fracción acumulada (empieza en 0,5 = redondeo)
-
-// --- Acceso directo a registros PIO (digitalRead/digitalWrite son lentos para una ISR) ---
-Pio* stepPort = nullptr;  uint32_t stepMask = 0;
-Pio* dirPort  = nullptr;  uint32_t dirMask  = 0;
-Pio* encPortA = nullptr;  uint32_t encMaskA = 0;
-Pio* encPortB = nullptr;  uint32_t encMaskB = 0;
-volatile uint8_t encUltimoEstado = 0;
-volatile bool    stepAlto        = false;   // STEP en alto: se baja en el siguiente tick
-volatile bool    dirActualHigh   = false;   // nivel actual del pin DIR
 
 constexpr float PULSOS_POR_MM = 200.0f; // Regla 5 µm @ leyendo en cuadratura completa 4x
 
 // =================== Backlash: configuración y estado ===================
 // Valor introducido por menú 5 (compensación medida)
 float  backlashSteps = 0;      // pasos de backlash
-
-// Estado para detección robusta de inversión en SYNC
-int8_t         lastDirSync   = 0;    // -1, 0, +1
-unsigned long  lastCompMs    = 0;    // lockout temporal tras compensar
-
-// Umbrales anti-ruido (ajustables)
-const long     REV_ARM_STEPS_MIN  = 3;     // mín. error en pasos para armar inversión
-const float    VEL_MIN_MM_MIN     = 1.0f;  // mín. velocidad mm/min para considerar movimiento real
-const uint16_t COMP_LOCKOUT_MS    = 300;   // ny o re-compensar durante 300 ms
+// En SYNC la inversión se detecta en la ISR de la regla (nucleo.h, con histéresis)
 // =======================================================================
 
 // Centrado horizontalmente (ajusta si hace falta según tamaño) Para no tener que recalcularlo siempre
@@ -113,6 +75,13 @@ char buffer[32]; // espacio suficiente para "    0.00  " + '\0'
 int velX = 0;
 int velY = 0;
 bool redraw = true;
+
+// Aviso de seguimiento perdido en SYNC (ver avisoSeguimiento)
+const uint32_t UMBRAL_RETRASO_PASOS = 5;
+int8_t   avisoMostrado    = -1;          // -1 forzar repintado, 0 nada, 1 rojo, 2 amarillo
+uint32_t avisoMaxMostrado = 0;
+uint32_t retrasoEnCorte   = 0;           // máx. retraso con la mesa a velocidad estable (Reset lo borra)
+uint8_t  muestrasEstables = 0;           // muestras de velocidad seguidas sin cambio (cada 200 ms)
 
 // UI
 struct MenuItem {
@@ -147,9 +116,7 @@ const int DER_IZQ_W = 100;
 const int DER_IZQ_H = 90;
 const int DER_IZQ_MARGIN = 10;
 
-// Estado del botón de sentido (true=Derecha, false=Izquierda)
-volatile bool syncDirRight = true;   // por defecto Derecha (lo lee la ISR)
-inline int syncDirSign() { return syncDirRight ? +1 : -1; }
+// Estado del botón de sentido: syncDirRight (nucleo.h), por defecto Derecha
 
 // --- Botón Intervalo(mm) ---
 const int INTERVAL_BTN_X = 370;   // abajo a la derecha (hueco libre)
@@ -158,19 +125,19 @@ const int INTERVAL_BTN_W = 100;
 const int INTERVAL_BTN_H = 90;
 
 // Inversión automática por intervalos de mm (0 => desactivado)
-float inversionCadaMM = 0.0f;
-int   ultimoIndiceInversion = 0;   // floor(|mm|/inversionCadaMM)
+float inversionCadaMM = 0.0f;     // la ISR usa su equivalente en pulsos (invPulsos)
 
 // === SETUP ===
 void setup() {
   Serial.begin(9600);
+  Serial.setInterruptPriority(2);   // por debajo de la regla (0) y del generador de pasos (1)
   setupPins();
-  setupMotor();
+  setupVariables();      // ANTES de la UI: el menú pinta valores guardados (INV)
+  prepararKSync();
+  recalcularVelocidadMax();
   setupEncoder();
   setupUI();
   setupTimers();
-  setupVariables();
-  prepararKSync();
   currentState = IDLE;
 
   snprintf(buffer, sizeof(buffer), "Vel: %6.1f mm/min", velocidadMMmin);
@@ -212,6 +179,43 @@ void prepararKSync() {
   interrupts();
 }
 
+// Periodo mínimo entre pasos (velocidad máxima) a partir de rpm y micropasos.
+// Acotado a lo que da el hardware (STEP necesita tiempo en alto y en bajo).
+void recalcularVelocidadMax() {
+  float p = 60.0f * F_TIMER / (pasosPorVuelta * microstepping * velocidadMotor);   // ticks
+  if (!(p >= PERIODO_MIN_HW_TICKS))  p = PERIODO_MIN_HW_TICKS;    // también NaN
+  if (p > PERIODO_ARRANQUE_TICKS)    p = PERIODO_ARRANQUE_TICKS;
+  noInterrupts();
+  periodoMinTicks = (uint32_t)p;
+  interrupts();
+}
+
+// Inversión automática: mm -> pulsos enteros para la ISR, sin disparar un cambio al configurarla
+void prepararInversion() {
+  long n = (inversionCadaMM > 0.0f) ? lroundf(inversionCadaMM * PULSOS_POR_MM) : 0;
+  noInterrupts();
+  invPulsos = n;
+  long rel = encoderCount - encoderReferencia; if (rel < 0) rel = -rel;
+  ultimoIndiceInversion = (n > 0) ? (rel + 2) / n : 0;
+  interrupts();
+}
+
+// Backlash para la ISR (entero)
+void prepararBacklash() {
+  long b = (backlashSteps > 0) ? lroundf(backlashSteps) : 0;
+  noInterrupts();
+  backlashPasosSync = b;
+  interrupts();
+}
+
+// Tras cambiar la relación con SYNC activo: el objetivo pasa a ser la posición actual
+void realinearObjetivo() {
+  noInterrupts();
+  pasosPendientes = pasosDados;
+  syncFrac        = 0x80000000UL;
+  interrupts();
+}
+
 static inline IRQn_Type irqDePuerto(Pio* p) {
   if (p == PIOA) return PIOA_IRQn;
   if (p == PIOB) return PIOB_IRQn;
@@ -242,13 +246,9 @@ void setupVariables(){
   if (isnan(inversionCadaMM)) inversionCadaMM = 0.0f;
 
   gradosPorPaso = 360.0f / (pasosPorVuelta * microstepping * reduction);
-}
 
-void setupMotor() {
-  const float sps = (velocidadMotor * 200.0f * microstepping) / 60.0f;
-  motor.setMaxSpeed(sps);
-  motor.setSpeed(sps);
-  motor.setAcceleration(500);
+  prepararInversion();
+  prepararBacklash();
 }
 
 void setupEncoder() {
@@ -271,95 +271,27 @@ void setupUI() {
   drawMenu();
 }
 
-volatile unsigned long velocidadPeriodo = 3000; // microsegundos entre pasos, variable que define la velocidad actual
-volatile unsigned long acumuladorMicros = 0;    // acumulador de tiempo en microsegundos
-volatile unsigned long tiempoISR = 100;         // periodo fijo del timer (ejemplo 100us)
-
+// Generador de pasos en TC1 canal 0 (= Timer3 de DueTimer, TC3_IRQn), configurado a mano:
+// cada interrupción programa la siguiente (programarSiguiente) en vez de un tick fijo.
 void setupTimers() {
-  Timer3.attachInterrupt(syncStepISR).start(tiempoISR); // cada 100 microsegundos como inicio
-  NVIC_SetPriority(TC3_IRQn, 1);   // Timer3 = TC3: justo por debajo de la regla
-  // Ya no hace falta Timer2: el pulso STEP se baja en el siguiente tick de Timer3 (100 µs)
+  // DIR en un nivel conocido antes de arrancar el generador
+  pinDir(dirActualHigh);
+
+  pmc_set_writeprotect(false);
+  pmc_enable_periph_clk(ID_TC3);
+  TC_Configure(TC1, 0, TC_CMR_WAVE | TC_CMR_WAVSEL_UP_RC | TC_CMR_TCCLKS_TIMER_CLOCK1);  // MCK/2 = 42 MHz
+  TC_SetRC(TC1, 0, REPOSO_TICKS);
+  TC1->TC_CHANNEL[0].TC_IER = TC_IER_CPCS;     // interrupción en el compare RC
+  TC1->TC_CHANNEL[0].TC_IDR = ~TC_IER_CPCS;
+  NVIC_SetPriority(TC3_IRQn, 1);               // justo por debajo de la regla
+  NVIC_ClearPendingIRQ(TC3_IRQn);
+  NVIC_EnableIRQ(TC3_IRQn);
+  TC_Start(TC1, 0);
 }
 
-// Tabla de cuadratura 4x: índice = (anterior << 2) | nuevo  (A = bit1, B = bit0)
-// Mismas transiciones que tu switch: +1 / -1 válidas, 0 sin cambio o inválida (glitch)
-static const int8_t QDEC[16] = {
-   0, +1, -1,  0,
-  -1,  0,  0, +1,
-  +1,  0,  0, -1,
-   0, -1, +1,  0
-};
-
-void encoderISR() {
-  // Lectura directa del puerto (25 y 27 están los dos en PIOD: una sola lectura)
-  uint32_t ra = encPortA->PIO_PDSR;
-  uint32_t rb = (encPortB == encPortA) ? ra : encPortB->PIO_PDSR;
-  uint8_t  s  = ((ra & encMaskA) ? 2 : 0) | ((rb & encMaskB) ? 1 : 0);
-  int8_t paso = QDEC[(encUltimoEstado << 2) | s];
-  encUltimoEstado = s;
-  if (!paso) return;
-
-  encoderCount += paso;
-  if (!syncActive) return;
-
-  // Objetivo SYNC en tiempo real: ± (kEnt + kFrac/2^32) pasos por pulso, con acarreo
-  uint32_t f = syncFrac, n;
-  if (paso > 0) { n = f + kFrac; pasosPendientes += kEnt + (n < f); }   // acarreo
-  else          { n = f - kFrac; pasosPendientes -= kEnt + (n > f); }   // préstamo
-  syncFrac = n;
-}
-
-
-void syncStepISR() {
-  // Fin del pulso STEP del tick anterior (pulso de 100 µs; DM556S pide ≥2,5 µs)
-  if (stepAlto) { stepPort->PIO_CODR = stepMask; stepAlto = false; }
-
-  if (!syncActive) return;
-
-  acumuladorMicros += tiempoISR;
-  if (acumuladorMicros < velocidadPeriodo) {
-    return; // aún no toca dar paso, esperar acumulación
-  }
-  acumuladorMicros -= velocidadPeriodo; // conserva el sobrante (antes se perdía con = 0)
-
-  long diferencia = pasosPendientes - pasosDados;
-
-  if (diferencia == 0) {
-    // Sin pasos pendientes: decelera al mismo ritmo que acelera, sin volver de golpe a 3000
-    if (velocidadPeriodo < 3000) velocidadPeriodo += 20;
-    acumuladorMicros = 0;
-    return;
-  }
-
-  // Control de aceleración suave:
-  if (velocidadPeriodo > velocidadPeriodoMinima) {    // límite de velocidad máxima (mínimo período)
-    velocidadPeriodo -= 20;                           // acelerar disminuyendo el período (más rápido)
-  }
-
-  // Dirección LÓGICA que reduce el error (no se toca)
-  bool forward_logic = (diferencia > 0);
-
-  // Dirección FÍSICA (lo que sale por DIR) -> SOLO aquí aplica el botón
-  bool forward_phys = syncDirRight ? forward_logic : !forward_logic;
-
-  // DIR solo se escribe si cambia. Si cambia, el paso sale en el siguiente tick
-  // (100 µs después): el DM556S necesita ≥5 µs entre DIR y STEP.
-  if (forward_phys != dirActualHigh) {
-    if (forward_phys) dirPort->PIO_SODR = dirMask; else dirPort->PIO_CODR = dirMask;
-    dirActualHigh = forward_phys;
-    acumuladorMicros = velocidadPeriodo - tiempoISR;   // dispara en el próximo tick
-    return;
-  }
-
-  // Pulso STEP por registro (se baja en el siguiente tick)
-  stepPort->PIO_SODR = stepMask;
-  stepAlto = true;
-
-  // Un paso menos que dar, tenemos en cuenta la dirección lógica, no la física.
-  pasosDados += forward_logic ? 1 : -1;
-
-  // >>> DRO: cuenta pasos según la dirección FÍSICA real (HIGH = DIR_LEVEL_RIGHT)
-  pasosFisicosAcum += forward_phys ? +1 : -1;
+void TC3_Handler() {
+  TC1->TC_CHANNEL[0].TC_SR;   // leer SR borra el flag
+  syncStepISR();
 }
 
 // === MANEJADORES MULTITAREA ===
@@ -367,6 +299,9 @@ void handleUI() {
   TSPoint p = ts.getPoint();
   pinMode(XM, OUTPUT);
   pinMode(YP, OUTPUT);
+
+  // La inversión automática la hace la ISR: aquí solo se repinta el botón
+  if (invCambio) { invCambio = false; drawDerIzqButton(); }
 
   if (p.z > MINPRESSURE && p.z < MAXPRESSURE) {
     int x = map(p.y, TS_TOP, TS_BOT, 0, TFT_WIDTH);
@@ -378,9 +313,11 @@ void handleUI() {
       showCalculator("Dientes (z)", &dientesZ, FLASH_DIENTES_Z, false);
       showCalculator("Beta", &anguloHelice, FLASH_BETA, false);
       showCalculator("Modulo(normal)", &modulo, FLASH_MODULO, false);
-      CalculadoraHelicoidal();
-      showHelicoidal();
+      showHelicoidal();  // calcula y muestra gradosPorMM / gradosPorPulsacion
+      escribirFloatFlash(FLASH_GRADOS_MM,   gradosPorMM);
+      escribirFloatFlash(FLASH_GRADOS_PULS, gradosPorPulsacion);
       prepararKSync();   // gradosPorMM ha cambiado
+      if (syncActive) realinearObjetivo();
       delay(200);
       drawMenu();
       return;
@@ -389,7 +326,10 @@ void handleUI() {
     // --- Toque en botón Derecha/Izquierda ---
     if (x > DER_IZQ_BTN_X && x < (DER_IZQ_BTN_X + DER_IZQ_W) &&
         y > DER_IZQ_Y     && y < (DER_IZQ_Y     + DER_IZQ_H)) {
+      noInterrupts();
       syncDirRight = !syncDirRight;    // alterna estado
+      if (syncActive) compensarHolgura(dirRegla);   // el motor invierte físicamente
+      interrupts();
       drawDerIzqButton();              // feedback inmediato
       delay(120);
       return;
@@ -399,12 +339,7 @@ void handleUI() {
     if (x > INTERVAL_BTN_X && x < (INTERVAL_BTN_X + INTERVAL_BTN_W) &&
         y > INTERVAL_BTN_Y && y < (INTERVAL_BTN_Y + INTERVAL_BTN_H)) {
       showCalculator("Inversion en X(mm)", &inversionCadaMM, FLASH_INVERSION_MM, false);
-      int idx = 0;
-      if (inversionCadaMM > 0.0f) {
-        float mmAbs = fabsf(mmActuales);
-        idx = (int)floor((mmAbs + 0.01f) / inversionCadaMM);
-      }
-      ultimoIndiceInversion = idx;
+      prepararInversion();
       drawIntervalButton();
       delay(150);
       drawMenu();
@@ -420,8 +355,8 @@ void handleUI() {
             // Configurar grados por mm
             showCalculator("Grados por mm", &gradosPorMM, FLASH_GRADOS_MM, true);
             /*Necesario para que si cambiamos los grados el motor no se vuelva loco*/
-            pasosPendientes = pasosDados;
             prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
+            realinearObjetivo();
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 1:
@@ -432,22 +367,21 @@ void handleUI() {
           case 2:
             // Pantalla para configurar aceleracion
             showCalculator("Velocidad Motor", &velocidadMotor, FLASH_VELOCIDAD_MOTOR, false);
-            velocidadPeriodoMinima = (unsigned long)(60000000UL / (pasosPorVuelta * microstepping * velocidadMotor));
-            Serial.println(velocidadPeriodoMinima);
-            setupMotor(); //Podría cambiar los datos de velocidad
+            recalcularVelocidadMax();
+            Serial.println(periodoMinTicks / TICKS_US);   // µs entre pasos a tope
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 3:
             // Modo sincronizado
             currentState = SYNC;
             redraw = true; //Para repintar todo
-            motor.moveTo(motor.currentPosition());          // target = posición actual
             mostrarPantallaSincronizacion();
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 4:
             // Ajuste de backlash del divisor (en grados)
             showCalculator("Backlash (pasos)", &backlashSteps, FLASH_BACKLASH, false);  // 2 decimales suele bastar
+            prepararBacklash();
             drawMenu();   // repinta el menú al volver
             break;
           case 5:
@@ -455,7 +389,8 @@ void handleUI() {
             showCalculator("Reduccion", &reduction, FLASH_REDUCTION, false);  // Relacionado con el divisor
             gradosPorPaso = 360.0 / (pasosPorVuelta * microstepping * reduction); // Recalculamos la relación
             prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
-            setupMotor(); //Podría cambiar los datos de velocidad
+            if (syncActive) realinearObjetivo();
+            recalcularVelocidadMax();  // el periodo depende de los micropasos
             drawMenu();   // repinta el menú al volver
             break;
         }
@@ -498,11 +433,8 @@ void mostrarPantallaSincronizacion() {
     drawButton(btnExitX, btnExitY, btnExitW, btnExitH, TFT_RED, "Exit", TFT_BLACK);
   };
 
-  // Variables estáticas para recordar valores previos y evitar redibujos innecesarios
-  static float lastGrados = -1.0;
-  static float lastMM = -1.0;
-
   drawButtons();
+  avisoMostrado = -1;   // repintar el aviso de seguimiento en esta pantalla
 
   // Dibuja etiquetas fijas solo una vez
   tft.setTextSize(2);
@@ -516,8 +448,6 @@ void mostrarPantallaSincronizacion() {
   int gradosXNum = valAreaX + 90;
   int mmXNum = valAreaX + 70;
 
-  char buffer[32]; // espacio suficiente para "    0.00  " + '\0'
-
   while (true) {
     TSPoint p = ts.getPoint();
     pinMode(YP, OUTPUT);
@@ -525,7 +455,6 @@ void mostrarPantallaSincronizacion() {
 
     static unsigned long lastVelTime = 0;
     static long lastEncoderCount = 0;
-    static float lastVelocidad = -1000.0;  // valor inicial muy diferente para forzar primera actualización
 
     // Constantes (simple y claro)
     const uint16_t VEL_MS        = 200;     // refresco cada ~200 ms
@@ -546,6 +475,11 @@ void mostrarPantallaSincronizacion() {
       // Pequeña zona muerta para evitar parpadeo
       if (fabsf(v_mm_min) < DEADBAND_MMm) v_mm_min = 0.0f;
 
+      // ¿Mesa a velocidad estable (cortando) o acelerando? ±10 % entre muestras
+      bool estable = fabsf(v_mm_min) >= 1.0f &&
+                     fabsf(v_mm_min - velocidadMMmin) <= 0.1f * fabsf(v_mm_min) + 1.0f;
+      muestrasEstables = estable ? (muestrasEstables < 255 ? muestrasEstables + 1 : 255) : 0;
+
       velocidadMMmin   = v_mm_min;
       lastVelTime      = ahora;
       lastEncoderCount = enc;
@@ -563,75 +497,34 @@ void mostrarPantallaSincronizacion() {
 
     mmActuales = (enc - encRef) / PULSOS_POR_MM;
 
-    // --- Inversión automática por intervalos de mm ---
-    if (inversionCadaMM > 0.0f) {
-      float mmAbs = fabsf(mmActuales);
-      int idx = (int)floor((mmAbs + 0.01f) / inversionCadaMM); // 20.01, 40.01, ...
-      if (idx != ultimoIndiceInversion) {
-        syncDirRight = !syncDirRight;   // equivale a DER_IZQ_BTN
-        drawDerIzqButton();             // feedback inmediato
-        ultimoIndiceInversion = idx;
-        Serial.println(syncDirRight ? "[AUTO-INV] Derecha" : "[AUTO-INV] Izquierda");
-      }
+    // --- Inversión automática: la hace la ISR de la regla; aquí solo se repinta ---
+    if (invCambio) {
+      invCambio = false;
+      drawDerIzqButton();             // feedback
+      Serial.println(syncDirRight ? "[AUTO-INV] Derecha" : "[AUTO-INV] Izquierda");
     }
 
-    // --- DRO de grados (SYNC = físico, MANUAL = AccelStepper) ---
-    bool s; long pRefLog, pRefFis, pFis;
+    // --- DRO de grados: siempre pasos FÍSICOS (un solo generador para SYNC y MANUAL) ---
+    long pRefFis, pFis;
     noInterrupts();
-    s       = syncActive;
-    pRefLog = pasosReferencia;     // referencia lógica (manual / control)
-    pRefFis = pasosRefFisico;      // referencia física (solo DRO)
+    pRefFis = pasosRefFisico;      // CERO del DRO
     pFis    = pasosFisicosAcum;    // acumulado físico
     interrupts();
 
-    long pasosNow       = s ? pFis : motor.currentPosition();
-    long pasosRefUsados = s ? pRefFis : pRefLog;
     // Pasos relativos desde Reset
-    long pasosRel       = pasosNow - pasosRefUsados;
+    long pasosRel       = pFis - pRefFis;
 
     // Si quieres circular 0..360, aplica mod; si prefieres signo real, no lo hagas
     const long PASOS_POR_VUELTA = (long)lroundf(360.0f / gradosPorPaso);
     long resto = pasosRel % PASOS_POR_VUELTA; if (resto < 0) resto += PASOS_POR_VUELTA;
     float gradosMostrar = resto * gradosPorPaso;   // (o: gradosMostrar = pasosRel * gradosPorPaso; con signo)
 
-    // --- Compensación de backlash en SYNC (robusta, anti-ruido) ---
-    if (syncActive && backlashSteps > 0) {
-      long errSteps;   // error = pasos que faltan por dar
-      noInterrupts();
-      errSteps = pasosPendientes - pasosDados;   // signo del movimiento pedido
-      interrupts();
-
-      // Dirección “deseada” por el control: -1, 0, +1
-      int8_t dir = (errSteps > 0) ? +1 : (errSteps < 0) ? -1 : 0;
-
-      // Umbrales anti-ruido
-      long  armSteps = (backlashSteps/4 > REV_ARM_STEPS_MIN) ? (backlashSteps/4) : REV_ARM_STEPS_MIN;
-      bool  magnitude_ok = (labs(errSteps) >= armSteps);          // no armes con errores pequeñitos
-      bool  speed_ok     = (fabsf(velocidadMMmin) >= VEL_MIN_MM_MIN); // evita jitter con mesa parada
-      bool  time_ok      = (millis() - lastCompMs) >= COMP_LOCKOUT_MS; // lockout temporal
-
-      // ¿Cambio real de sentido?
-      bool reversal = (dir != 0) && (dir != lastDirSync);
-
-      if (reversal && magnitude_ok && speed_ok && time_ok) {
-        // 1) Empuja el objetivo 'pasosPendientes' con los pasos de holgura…
-        // 2) …y corrige 'pasosReferencia' para que el DRO NO cambie al tomar holgura.
-        noInterrupts();
-        pasosPendientes += dir * backlashSteps;   // el motor tomará holgura primero
-        pasosReferencia += dir * backlashSteps;   // el DRO sigue “quieto” durante esa toma
-        pasosRefFisico  += dir * backlashSteps;   // << evita que el DRO cambie por la holgura
-        interrupts();
-
-        lastCompMs  = millis();   // arranca lockout
-        lastDirSync = dir;        // recuerda el nuevo sentido
-      } else if (dir != 0) {
-        // Movimiento “normal”: solo actualiza el sentido recordado
-        lastDirSync = dir;
-      }
-    }
+    // --- Backlash en SYNC: lo hace la ISR de la regla (nucleo.h) en cuanto la regla invierte ---
 
     repintadoLigero(gradosMostrar, mmActuales, velocidadMMmin,
                 gradosXNum, gradosY, mmXNum, mmY, velX, velY);
+
+    avisoSeguimiento();
 
     if (p.z > MINPRESSURE && p.z < MAXPRESSURE) {
       int x = map(p.y, TS_TOP, TS_BOT, 0, TFT_WIDTH);
@@ -641,40 +534,27 @@ void mostrarPantallaSincronizacion() {
       if (x >= btnSyncX && x <= (btnSyncX + btnSyncW) && y >= btnSyncY && y <= (btnSyncY + btnSyncH)) {
         if (!syncActive) {
           // --- ACTIVAR SYNC: no mover nada ni cambiar ceros ---
-          motor.stop();  // suelta AccelStepper por si tenía un perfil activo
           prepararKSync();
 
           // Todo se alinea ANTES de poner syncActive = true, con interrupciones paradas:
           // así ninguna ISR ve un estado a medias. A partir de aquí el objetivo
           // lo mueve la ISR de la regla, pulso a pulso.
           noInterrupts();
-          long posManual   = motor.currentPosition();   // pasos ACTUALES del motor (MANUAL)
-          pasosDados       = posManual;                 // alinea contador de la ISR
-          pasosPendientes  = posManual;                 // sin cola inicial
-          syncFrac         = 0x80000000UL;              // redondeo al paso más cercano
-          syncOffsetSteps  = 0;
-          dirActualHigh    = (dirPort->PIO_ODSR & dirMask) != 0;   // nivel real de DIR
-          velocidadPeriodo = 3000;                      // arranque como siempre
-          acumuladorMicros = 0;
-          syncActive       = true;
+          syncFrac     = 0x80000000UL;              // redondeo al paso más cercano
+          extremoRegla = encoderCount;              // referencia para detectar inversión de la regla
+          syncActive   = true;
           interrupts();
         }
         else {
-          // --- DESACTIVAR SYNC: no mover nada ni cambiar ceros ---
-          long posISR;
+          // --- DESACTIVAR SYNC: el motor se queda donde está ---
           noInterrupts();
           syncActive      = false;
-          posISR          = pasosDados;   // posición real que llevaba la ISR
-          pasosPendientes = 0;
-          syncOffsetSteps = 0;            // limpiar el offset al salir
+          pasosPendientes = pasosDados;   // sin cola pendiente
           interrupts();
-          motor.setCurrentPosition(posISR);  // alinear AccelStepper a la posición real sin salto
         }
         // Feedback visual si quieres:
         drawButtons();
-        // Pausa cooperativa breve (no bloquees run en MANUAL)
-        unsigned long t0 = millis();
-        while (millis() - t0 < 150) { if (!syncActive) motor.run(); delay(1); }
+        delay(150);   // el motor lo mueve Timer3: el delay ya no lo frena
         continue;
       }
 
@@ -703,14 +583,13 @@ void mostrarPantallaSincronizacion() {
       if (x >= btnResetX && x <= (btnResetX + btnResetW) && y >= btnResetY && y <= (btnResetY + btnResetH)) {
         gradosActuales = 0.0;
         mmActuales = 0.0;
-        motor.setCurrentPosition(0);
 
         noInterrupts();
-        encoderReferencia = encoderCount;
-        pasosReferencia   = syncActive ? pasosDados         : motor.currentPosition();
-        pasosRefFisico    = syncActive ? pasosFisicosAcum   : motor.currentPosition(); // << clave
-        syncOffsetSteps   = 0;
+        encoderReferencia     = encoderCount;
+        pasosRefFisico        = pasosFisicosAcum;
+        ultimoIndiceInversion = 0;    // mm = 0: sin inversión automática espuria al resetear
         interrupts();
+        retrasoEnCorte = 0;           // nueva pasada: se olvida el aviso de seguimiento
 
         drawButtons();
         delay(200);
@@ -724,9 +603,7 @@ void mostrarPantallaSincronizacion() {
       }
     }
 
-    // En SYNC el objetivo lo actualiza la ISR de la regla en cada pulso (tiempo real):
-    // el loop y la pantalla ya no frenan el seguimiento.
-    if (!syncActive) motor.run();
+    // El motor lo mueve Timer3 (SYNC y MANUAL): el loop y la pantalla no frenan el movimiento.
   }
 }
 
@@ -932,6 +809,8 @@ void drawBoldTextCentered(const char* text, int x, int y, int w, int h, uint16_t
 }
 
 
+#define FLASH_START_PTR ((const byte*)IFLASH1_ADDR)   // misma zona que usa DueFlashStorage
+
 float leerFloatFlash(int dir) {
   byte buf[4];
   for (int i = 0; i < 4; i++) {
@@ -945,10 +824,10 @@ float leerFloatFlash(int dir) {
 void escribirFloatFlash(int dir, float val) {
   byte buf[4];
   memcpy(buf, &val, sizeof(float));
-  for (int i = 0; i < 4; i++) {
-    dueFlashStorage.write(dir + i, buf[i]);
-  }
-  delay(50);
+  // Solo si cambia, y los 4 bytes en UNA escritura: todos los parámetros comparten
+  // página de flash (~10.000 ciclos de borrado). Antes: 4 borrados por OK, aunque no cambiase.
+  if (memcmp(buf, FLASH_START_PTR + dir, sizeof(float)) == 0) return;
+  dueFlashStorage.write(dir, buf, sizeof(float));
 }
 
 void drawMenu() {
@@ -983,6 +862,7 @@ void drawButton(int x, int y, int w, int h, uint16_t fillColor, const char* text
 // --- Mover motor (MANUAL) con compensación de backlash ---
 // 'grados' es relativo, puede ser positivo o negativo.
 // Requiere: 'gradosPorPaso' (p.ej. 0.01°) y 'backlashSteps' (de menú 5) definidos globalmente.
+// Solo cambia el objetivo: el movimiento lo hace syncStepISR() (nucleo.h).
 void moverMotor(float grados) {
   // 1) convierte grados a pasos (redondeo correcto)
   long pasos = lroundf(grados / gradosPorPaso);   // mantiene el signo
@@ -997,19 +877,58 @@ void moverMotor(float grados) {
 
   if (backlashSteps > 0 && dirReq != 0 && dirReq != lastDirManual) {
     // añade pasos de toma de holgura al objetivo...
-    extra = dirReq * backlashSteps;
-
-    // ...y corrige el cero del DRO para que NO cambie durante esa toma
-    noInterrupts();
-    pasosReferencia += extra;                     // mantiene grados mostrados estables
-    interrupts();
-
+    extra = dirReq * lroundf(backlashSteps);
     lastDirManual = dirReq;                       // nuevo sentido registrado
   }
 
-  // 4) objetivo final: pasos solicitados + (eventual) compensación
-  long objetivo = motor.currentPosition() + pasos + extra;
-  motor.moveTo(objetivo);
+  // 4) objetivo final: pasos solicitados + (eventual) compensación.
+  //    Lo ejecuta Timer3 con rampa y frenada; en MANUAL lógico = físico, así que
+  //    el cero del DRO se corre 'extra' para que NO cambie durante la toma de holgura.
+  noInterrupts();
+  pasosPendientes += pasos + extra;
+  pasosRefFisico  += extra;
+  interrupts();
+}
+
+// --- Aviso de seguimiento perdido (SYNC) ---
+// El PAP no puede seguir aceleraciones de la mesa por encima de su rampa: es
+// normal al acelerar en vacío. Por eso:
+//   rojo     -> AHORA el motor va más de UMBRAL pasos por detrás de la regla
+//               (temporal: desaparece al recuperar)
+//   amarillo -> se ha perdido con la mesa a velocidad ESTABLE, es decir,
+//               cortando: la pieza puede tener error. Se queda hasta Reset.
+// La toma de holgura (backlash) no cuenta como pérdida.
+void avisoSeguimiento() {
+  static unsigned long ultimo = 0;
+  unsigned long ahora = millis();
+  if (ahora - ultimo < 100) return;      // 10 Hz: suficiente para el ojo, no carga el bucle
+  ultimo = ahora;
+
+  // Máximo retraso de la ventana de 100 ms (la ISR lo va subiendo; aquí se reinicia)
+  uint32_t mx; long b;
+  noInterrupts();
+  mx = retrasoMax; retrasoMax = 0; b = backlashPasosSync;
+  interrupts();
+  const uint32_t umbral = UMBRAL_RETRASO_PASOS + (uint32_t)b;
+
+  bool perdido = syncActive && mx > umbral;
+  if (perdido && muestrasEstables >= 2 && mx > retrasoEnCorte) retrasoEnCorte = mx;
+
+  int8_t   estado = perdido ? 1 : (syncActive && retrasoEnCorte > 0 ? 2 : 0);
+  uint32_t valor  = (estado == 1) ? mx : retrasoEnCorte;
+  if (estado == avisoMostrado && valor == avisoMaxMostrado) return;   // nada nuevo que pintar
+  avisoMostrado = estado; avisoMaxMostrado = valor;
+
+  const int y = 222;
+  tft.fillRect(60, y, 360, 20, TFT_BLACK);
+  if (estado == 0) return;
+  char txt[40];
+  if (estado == 1) snprintf(txt, sizeof(txt), "SEGUIMIENTO PERDIDO %lu pasos", (unsigned long)valor);
+  else             snprintf(txt, sizeof(txt), "PERDIDA EN CORTE: max %lu", (unsigned long)valor);
+  tft.setTextSize(2);
+  tft.setTextColor(estado == 1 ? TFT_RED : TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(60, y);
+  tft.print(txt);
 }
 
 // Repitamos en cada iteración una cosa, para no saturar la cpu.
@@ -1038,18 +957,15 @@ void repintadoLigero(float gradosMostrar, float mmActuales, float velocidadMMmin
     snprintf(buffer, sizeof(buffer), " %6.2f  ", gradosMostrar);
     tft.setCursor(gradosXNum, gradosY);
     tft.print(buffer);
-    if (!syncActive) motor.run();
 
     snprintf(buffer, sizeof(buffer), " %7.2f  ", mmActuales);
     tft.setCursor(mmXNum, mmY);
     tft.print(buffer);
-    if (!syncActive) motor.run();
 
     tft.setTextSize(3);
     snprintf(buffer, sizeof(buffer), "Vel: %6.1f mm/min", velocidadMMmin);
     tft.setCursor(velX, velY);           // usa tus velX/velY precalculados
     tft.print(buffer);
-    if (!syncActive) motor.run();
 
     redraw  = false;
     return;
@@ -1057,31 +973,26 @@ void repintadoLigero(float gradosMostrar, float mmActuales, float velocidadMMmin
 
   switch (phase) {
     case 0: { // ------- GRADOS -------
-      if(!syncActive) motor.run();
       if (fabsf(gradosMostrar - shownGrados) > 0.01f) {     // 1 paso = 0.01°
         tft.setTextSize(2);
         snprintf(buffer, sizeof(buffer), " %6.2f  ", gradosMostrar);
         tft.setCursor(gradosXNum, gradosY);
         tft.print(buffer);
         shownGrados = gradosMostrar;
-        if(!syncActive) motor.run();
       }
     } break;
 
     case 1: { // ------- MM -------
-      if(!syncActive) motor.run();
       if (fabsf(mmActuales - shownMM) > 0.01f) {            // 0.01 mm
         tft.setTextSize(2);
         snprintf(buffer, sizeof(buffer), " %7.2f  ", mmActuales);
         tft.setCursor(mmXNum, mmY);
         tft.print(buffer);
         shownMM = mmActuales;
-        if(!syncActive) motor.run();
       }
     } break;
 
     case 2: { // ------- VELOCIDAD -------
-      if(!syncActive) motor.run();
       if (fabsf(velocidadMMmin - shownVel) > 0.1f) {        // 0.1 mm/min
         tft.setTextSize(3);
         snprintf(buffer, sizeof(buffer), "Vel: %6.1f mm/min", velocidadMMmin);
@@ -1089,7 +1000,6 @@ void repintadoLigero(float gradosMostrar, float mmActuales, float velocidadMMmin
         tft.setCursor(velXn, velYn);
         tft.print(buffer);
         shownVel = velocidadMMmin;
-        if(!syncActive) motor.run();
       }
     } break;
   }
@@ -1130,25 +1040,6 @@ void drawCalcGearButton() {
   const int ty = y + h - 20;
   tft.setCursor(tx, ty);
   tft.print(label);
-}
-
-void CalculadoraHelicoidal()
-{
-  // Entrada ya recogida por showCalculator():
-  // int   dientesZ;        // Z
-  // float anguloHelice;    // β en grados
-  // float modulo;          // módulo normal (asumido)
-
-  // Si tu "modulo" ya es transversal, pon esto a false:
-  bool moduloEsNormal = true;
-
-  float beta = anguloHelice * (PI / 180.0f);
-  float mt   = moduloEsNormal ? (modulo / cos(beta)) : modulo;  // módulo transversal
-  float d    = mt * dientesZ;                                   // diámetro primitivo
-  float lead = PI * d * tan(beta);                              // avance axial por vuelta
-
-  gradosPorMM       = (lead != 0.0f) ? (360.0f / lead) : 0.0f;
-  gradosPorPulsacion   = 360.0f / dientesZ;                  // indexado entre dientes
 }
 
 static inline float deg2rad(float d) { return d * (PI / 180.0f); }
