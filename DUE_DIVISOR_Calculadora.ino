@@ -41,7 +41,7 @@ DueFlashStorage dueFlashStorage;
 // Configuración de parámetros
 float gradosPorMM = 1.00;
 float gradosPorPulsacion = 1.00;
-bool syncActive = false;
+volatile bool syncActive = false;
 float gradosActuales = 0.0;
 float mmActuales = 0.0;
 long encoderReferencia = 0;
@@ -49,7 +49,7 @@ long pasosReferencia = 0;
 volatile long encoderCount = 0;
 
 float velocidadMotor = 400.0;  // Valor inicial deseado (ejemplo: 100 rpm)
-float velocidadPeriodoMinima = 375;  // tiempo entre pasos en µs que son unas 400rpms
+volatile uint32_t velocidadPeriodoMinima = 375;  // tiempo entre pasos en µs que son unas 400rpms (ENTERO: la ISR lo compara)
 
 // Encoder
 #define ENCODER_A 27
@@ -75,6 +75,21 @@ volatile long syncOffsetSteps = 0;   // offset interno para SYNC
 
 volatile long pasosFisicosAcum = 0;   // ya lo usas si cambiaste el DRO a “físico”
 volatile long pasosRefFisico   = 0;   // CERO del DRO físico
+
+// --- Objetivo SYNC en tiempo real: lo actualiza la ISR de la regla en cada pulso ---
+// pasos por pulso = kEnt + kFrac/2^32 (punto fijo). Por pulso: una suma de 32 bits + acarreo.
+volatile uint32_t kEnt     = 0;
+volatile uint32_t kFrac    = 0;
+volatile uint32_t syncFrac = 0x80000000UL;   // fracción acumulada (empieza en 0,5 = redondeo)
+
+// --- Acceso directo a registros PIO (digitalRead/digitalWrite son lentos para una ISR) ---
+Pio* stepPort = nullptr;  uint32_t stepMask = 0;
+Pio* dirPort  = nullptr;  uint32_t dirMask  = 0;
+Pio* encPortA = nullptr;  uint32_t encMaskA = 0;
+Pio* encPortB = nullptr;  uint32_t encMaskB = 0;
+volatile uint8_t encUltimoEstado = 0;
+volatile bool    stepAlto        = false;   // STEP en alto: se baja en el siguiente tick
+volatile bool    dirActualHigh   = false;   // nivel actual del pin DIR
 
 constexpr float PULSOS_POR_MM = 200.0f; // Regla 5 µm @ leyendo en cuadratura completa 4x
 
@@ -133,7 +148,7 @@ const int DER_IZQ_H = 90;
 const int DER_IZQ_MARGIN = 10;
 
 // Estado del botón de sentido (true=Derecha, false=Izquierda)
-bool syncDirRight = true;   // por defecto Derecha
+volatile bool syncDirRight = true;   // por defecto Derecha (lo lee la ISR)
 inline int syncDirSign() { return syncDirRight ? +1 : -1; }
 
 // --- Botón Intervalo(mm) ---
@@ -155,6 +170,7 @@ void setup() {
   setupUI();
   setupTimers();
   setupVariables();
+  prepararKSync();
   currentState = IDLE;
 
   snprintf(buffer, sizeof(buffer), "Vel: %6.1f mm/min", velocidadMMmin);
@@ -176,6 +192,31 @@ void setupPins() {
   pinMode(DIR_PIN, OUTPUT);
   pinMode(ENCODER_A, INPUT);
   pinMode(ENCODER_B, INPUT);
+
+  // Registros PIO para las ISR
+  stepPort = g_APinDescription[STEP_PIN].pPort;   stepMask = g_APinDescription[STEP_PIN].ulPin;
+  dirPort  = g_APinDescription[DIR_PIN].pPort;    dirMask  = g_APinDescription[DIR_PIN].ulPin;
+  encPortA = g_APinDescription[ENCODER_A].pPort;  encMaskA = g_APinDescription[ENCODER_A].ulPin;
+  encPortB = g_APinDescription[ENCODER_B].pPort;  encMaskB = g_APinDescription[ENCODER_B].ulPin;
+}
+
+// Relación pasos/pulso de regla en punto fijo (FUERA de la ISR; aquí sí puede haber float)
+void prepararKSync() {
+  double k = (double)gradosPorMM / PULSOS_POR_MM / gradosPorPaso;
+  if (!(k > 0)) k = 0;
+  uint32_t ent  = (uint32_t)k;
+  uint32_t frac = (uint32_t)((k - ent) * 4294967296.0);
+  noInterrupts();
+  kEnt  = ent;
+  kFrac = frac;
+  interrupts();
+}
+
+static inline IRQn_Type irqDePuerto(Pio* p) {
+  if (p == PIOA) return PIOA_IRQn;
+  if (p == PIOB) return PIOB_IRQn;
+  if (p == PIOC) return PIOC_IRQn;
+  return PIOD_IRQn;
 }
 
 void setupVariables(){
@@ -211,8 +252,14 @@ void setupMotor() {
 }
 
 void setupEncoder() {
+  // Estado real de partida (la primera transición se cuenta bien)
+  encUltimoEstado = ((encPortA->PIO_PDSR & encMaskA) ? 2 : 0) |
+                    ((encPortB->PIO_PDSR & encMaskB) ? 1 : 0);
   attachInterrupt(digitalPinToInterrupt(ENCODER_A), encoderISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_B), encoderISR, CHANGE);
+  // Prioridad 0 (máxima): la regla no puede esperar a nadie
+  NVIC_SetPriority(irqDePuerto(encPortA), 0);
+  NVIC_SetPriority(irqDePuerto(encPortB), 0);
 }
 
 void setupUI() {
@@ -230,57 +277,57 @@ volatile unsigned long tiempoISR = 100;         // periodo fijo del timer (ejemp
 
 void setupTimers() {
   Timer3.attachInterrupt(syncStepISR).start(tiempoISR); // cada 100 microsegundos como inicio
-
-  // Configurar Timer2 para final pulso STEP
-  Timer2.attachInterrupt(stepEnd).setPeriod(20).stop(); // 50 microsegundos de pulso
+  NVIC_SetPriority(TC3_IRQn, 1);   // Timer3 = TC3: justo por debajo de la regla
+  // Ya no hace falta Timer2: el pulso STEP se baja en el siguiente tick de Timer3 (100 µs)
 }
 
+// Tabla de cuadratura 4x: índice = (anterior << 2) | nuevo  (A = bit1, B = bit0)
+// Mismas transiciones que tu switch: +1 / -1 válidas, 0 sin cambio o inválida (glitch)
+static const int8_t QDEC[16] = {
+   0, +1, -1,  0,
+  -1,  0,  0, +1,
+  +1,  0,  0, -1,
+   0, -1, +1,  0
+};
+
 void encoderISR() {
-  static uint8_t lastState = 0;
+  // Lectura directa del puerto (25 y 27 están los dos en PIOD: una sola lectura)
+  uint32_t ra = encPortA->PIO_PDSR;
+  uint32_t rb = (encPortB == encPortA) ? ra : encPortB->PIO_PDSR;
+  uint8_t  s  = ((ra & encMaskA) ? 2 : 0) | ((rb & encMaskB) ? 1 : 0);
+  int8_t paso = QDEC[(encUltimoEstado << 2) | s];
+  encUltimoEstado = s;
+  if (!paso) return;
 
-   // Lee A/B y forma el estado 2-bit: A en el bit1, B en el bit0
-  uint8_t encState = (digitalRead(ENCODER_A) << 1) | digitalRead(ENCODER_B);
+  encoderCount += paso;
+  if (!syncActive) return;
 
-  int8_t transition = (lastState << 2) | encState;
-
-  switch (transition) {
-    case 0b0001:
-    case 0b0111:
-    case 0b1110:
-    case 0b1000:
-      encoderCount++;
-      break;
-
-    case 0b0010:
-    case 0b0100:
-    case 0b1101:
-    case 0b1011:
-      encoderCount--;
-      break;
-
-    default:
-      // Estado inválido (rebote o glitch)
-      break;
-  }
-
-  lastState = encState;
+  // Objetivo SYNC en tiempo real: ± (kEnt + kFrac/2^32) pasos por pulso, con acarreo
+  uint32_t f = syncFrac, n;
+  if (paso > 0) { n = f + kFrac; pasosPendientes += kEnt + (n < f); }   // acarreo
+  else          { n = f - kFrac; pasosPendientes -= kEnt + (n > f); }   // préstamo
+  syncFrac = n;
 }
 
 
 void syncStepISR() {
+  // Fin del pulso STEP del tick anterior (pulso de 100 µs; DM556S pide ≥2,5 µs)
+  if (stepAlto) { stepPort->PIO_CODR = stepMask; stepAlto = false; }
+
   if (!syncActive) return;
 
   acumuladorMicros += tiempoISR;
   if (acumuladorMicros < velocidadPeriodo) {
     return; // aún no toca dar paso, esperar acumulación
   }
-  acumuladorMicros = 0; // resetea acumulador
+  acumuladorMicros -= velocidadPeriodo; // conserva el sobrante (antes se perdía con = 0)
 
   long diferencia = pasosPendientes - pasosDados;
 
   if (diferencia == 0) {
-    // Motor detenido, velocidad máxima para cuando arranque (baja frecuencia de pasos)
-    velocidadPeriodo = 3000;
+    // Sin pasos pendientes: decelera al mismo ritmo que acelera, sin volver de golpe a 3000
+    if (velocidadPeriodo < 3000) velocidadPeriodo += 20;
+    acumuladorMicros = 0;
     return;
   }
 
@@ -295,24 +342,24 @@ void syncStepISR() {
   // Dirección FÍSICA (lo que sale por DIR) -> SOLO aquí aplica el botón
   bool forward_phys = syncDirRight ? forward_logic : !forward_logic;
 
-  // Escribe DIR físico
-  uint8_t dirLevel = forward_phys ? HIGH : LOW;          // invierte si tu hardware es al revés
-  digitalWrite(DIR_PIN, dirLevel);
+  // DIR solo se escribe si cambia. Si cambia, el paso sale en el siguiente tick
+  // (100 µs después): el DM556S necesita ≥5 µs entre DIR y STEP.
+  if (forward_phys != dirActualHigh) {
+    if (forward_phys) dirPort->PIO_SODR = dirMask; else dirPort->PIO_CODR = dirMask;
+    dirActualHigh = forward_phys;
+    acumuladorMicros = velocidadPeriodo - tiempoISR;   // dispara en el próximo tick
+    return;
+  }
 
-  //da el pulso de movimiento y activa el temporizador para parar el pulso.
-  digitalWrite(STEP_PIN, HIGH);
-  Timer2.start(); // Arranca timer para apagar pulso
+  // Pulso STEP por registro (se baja en el siguiente tick)
+  stepPort->PIO_SODR = stepMask;
+  stepAlto = true;
 
   // Un paso menos que dar, tenemos en cuenta la dirección lógica, no la física.
   pasosDados += forward_logic ? 1 : -1;
 
-  // >>> DRO: cuenta pasos según la dirección FÍSICA real
-  pasosFisicosAcum += (dirLevel == DIR_LEVEL_RIGHT) ? +1 : -1;
-}
-
-void stepEnd() {
-  digitalWrite(STEP_PIN, LOW);  // Termina pulso STEP
-  Timer2.stop();                // Detiene timer hasta siguiente paso
+  // >>> DRO: cuenta pasos según la dirección FÍSICA real (HIGH = DIR_LEVEL_RIGHT)
+  pasosFisicosAcum += forward_phys ? +1 : -1;
 }
 
 // === MANEJADORES MULTITAREA ===
@@ -333,6 +380,7 @@ void handleUI() {
       showCalculator("Modulo(normal)", &modulo, FLASH_MODULO, false);
       CalculadoraHelicoidal();
       showHelicoidal();
+      prepararKSync();   // gradosPorMM ha cambiado
       delay(200);
       drawMenu();
       return;
@@ -373,6 +421,7 @@ void handleUI() {
             showCalculator("Grados por mm", &gradosPorMM, FLASH_GRADOS_MM, true);
             /*Necesario para que si cambiamos los grados el motor no se vuelva loco*/
             pasosPendientes = pasosDados;
+            prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 1:
@@ -405,6 +454,7 @@ void handleUI() {
             showCalculator("MicroStepping", &microstepping, FLASH_MICROSTEPPING, false);  // Relacionado con el driver
             showCalculator("Reduccion", &reduction, FLASH_REDUCTION, false);  // Relacionado con el divisor
             gradosPorPaso = 360.0 / (pasosPorVuelta * microstepping * reduction); // Recalculamos la relación
+            prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
             setupMotor(); //Podría cambiar los datos de velocidad
             drawMenu();   // repinta el menú al volver
             break;
@@ -589,36 +639,31 @@ void mostrarPantallaSincronizacion() {
 
       // BOTON SYNC
       if (x >= btnSyncX && x <= (btnSyncX + btnSyncW) && y >= btnSyncY && y <= (btnSyncY + btnSyncH)) {
-        syncActive = !syncActive;
-
-        if (syncActive) {
+        if (!syncActive) {
           // --- ACTIVAR SYNC: no mover nada ni cambiar ceros ---
           motor.stop();  // suelta AccelStepper por si tenía un perfil activo
+          prepararKSync();
 
-          long posManual, enc, encRef, pRef;
+          // Todo se alinea ANTES de poner syncActive = true, con interrupciones paradas:
+          // así ninguna ISR ve un estado a medias. A partir de aquí el objetivo
+          // lo mueve la ISR de la regla, pulso a pulso.
           noInterrupts();
-          posManual = motor.currentPosition();  // pasos ACTUALES del motor (MANUAL)
-          enc       = encoderCount;
-          encRef    = encoderReferencia;        // NO cambiar: mm solo cambian con la regla o Reset
-          pRef      = pasosReferencia;          // NO cambiar: cero de ° solo cambia con Reset
-          interrupts();
-
-          // Objetivo "base" según la regla y tus ceros actuales (donde SYNC intentaría llevar el motor)
-          float deltaMM_act   = (enc - encRef) / PULSOS_POR_MM;
-          float gradosObj_act = deltaMM_act * gradosPorMM;
-          long  pasosBase_act = pRef + lroundf(gradosObj_act / gradosPorPaso);
-
-          // Offset para enganchar SIN mover nada ni cambiar el DRO:
-          noInterrupts();
-          syncOffsetSteps = posManual - pasosBase_act; // desde YA, objetivo == posManual
-          pasosDados      = posManual;                 // alinea contador de la ISR
-          pasosPendientes = posManual;                 // sin cola inicial
+          long posManual   = motor.currentPosition();   // pasos ACTUALES del motor (MANUAL)
+          pasosDados       = posManual;                 // alinea contador de la ISR
+          pasosPendientes  = posManual;                 // sin cola inicial
+          syncFrac         = 0x80000000UL;              // redondeo al paso más cercano
+          syncOffsetSteps  = 0;
+          dirActualHigh    = (dirPort->PIO_ODSR & dirMask) != 0;   // nivel real de DIR
+          velocidadPeriodo = 3000;                      // arranque como siempre
+          acumuladorMicros = 0;
+          syncActive       = true;
           interrupts();
         }
         else {
           // --- DESACTIVAR SYNC: no mover nada ni cambiar ceros ---
           long posISR;
           noInterrupts();
+          syncActive      = false;
           posISR          = pasosDados;   // posición real que llevaba la ISR
           pasosPendientes = 0;
           syncOffsetSteps = 0;            // limpiar el offset al salir
@@ -679,24 +724,9 @@ void mostrarPantallaSincronizacion() {
       }
     }
 
-    if (syncActive) {
-      // Modo sincronizado (ISR controla el movimiento)
-      long enc, encRef, pRef;
-      noInterrupts();
-      enc   = encoderCount;
-      encRef= encoderReferencia;   // <-- NO tocar aquí
-      pRef  = pasosReferencia;     // <-- NO tocar aquí
-      interrupts();
-
-      float deltaMM        = (enc - encRef) / PULSOS_POR_MM;      // 200 pulsos/mm
-      float gradosObjetivo = deltaMM * gradosPorMM;
-      long  pasosBase      = pRef + lroundf(gradosObjetivo / gradosPorPaso);
-
-      // OBJETIVO FINAL: base + offset interno (enganche sin mover ceros)
-      noInterrupts();
-      pasosPendientes = pasosBase + syncOffsetSteps;
-      interrupts();
-    } else motor.run();
+    // En SYNC el objetivo lo actualiza la ISR de la regla en cada pulso (tiempo real):
+    // el loop y la pantalla ya no frenan el seguimiento.
+    if (!syncActive) motor.run();
   }
 }
 
