@@ -1,5 +1,8 @@
 # Divisor DUE con calculadora helicoidal: notas técnicas
 
+Sketch en `DUE_DIVISOR_Calculadora/` (abrir `DUE_DIVISOR_Calculadora.ino` con el IDE de Arduino;
+los `.h` de la misma carpeta van con él).
+
 Arduino Due + regla óptica en X (5 µm, cuadratura 4x = 200 pulsos/mm) + PAP con DM556S
 en el divisor. **Prioridad 1: que el divisor siga a la regla.**
 
@@ -63,6 +66,7 @@ Existe una rampa opcional de aceleración constante (`#define RAMPA_ACEL_CONSTAN
 `test/sim.cpp` compila `nucleo.h` tal cual, con pines y timer simulados, y comprueba los tiempos del DM556S, el seguimiento, el backlash, la inversión y la frenada.
 
 ```
+cd DUE_DIVISOR_Calculadora
 g++ -std=c++17 -O2 -Wall -o sim test/sim.cpp && ./sim
 g++ -std=c++17 -O2 -Wall -DRAMPA_ACEL_CONSTANTE -o sim test/sim.cpp && ./sim
 ```
@@ -94,4 +98,6 @@ Resultados con la rampa original (micropaso 2, reducción 90, 1,2 °/mm):
 7. **INV cada X mm:** debe invertir en la cota exacta.
 8. **Apagar y encender:** los parámetros (incluido el resultado de la calculadora) deben conservarse.
 
-Si algo falla, v1 sigue en el historial (`git checkout dad7172 -- DUE_DIVISOR_Calculadora.ino`).
+Si algo falla, v1 sigue en el historial:
+`git show dad7172:DUE_DIVISOR_Calculadora.ino > DUE_DIVISOR_Calculadora/DUE_DIVISOR_Calculadora.ino`
+(la v1 no usa `nucleo.h`; puede quedarse en la carpeta sin molestar).
