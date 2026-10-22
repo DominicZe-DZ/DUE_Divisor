@@ -19,6 +19,8 @@
 #define FLASH_BETA              28
 #define FLASH_MODULO            32
 #define FLASH_INVERSION_MM      36
+#define FLASH_ACELERACION       40
+#define FLASH_MODO              44
 
 // === ESTADO DEL SISTEMA ===
 enum SystemState { IDLE, MANUAL, SYNC };
@@ -44,6 +46,8 @@ float gradosActuales = 0.0;
 float mmActuales = 0.0;
 
 float velocidadMotor = 400.0;  // rpm del motor a velocidad máxima
+float aceleracionMotor = 100.0; // rev/s² del motor (modo SUAVE). Se mide con la prueba del menú Motor
+float modoSeguimiento  = 0;     // 0 = CLÁSICO, 1 = SUAVE (float para guardarlo como el resto)
 
 // Encoder
 #define ENCODER_A 27
@@ -76,12 +80,21 @@ int velX = 0;
 int velY = 0;
 bool redraw = true;
 
+// Línea de estado de la pantalla SYNC: modo de seguimiento y errores de regla
+uint32_t estadoMostrado = 0xFFFFFFFF;
+
 // Aviso de seguimiento perdido en SYNC (ver avisoSeguimiento)
 const uint32_t UMBRAL_RETRASO_PASOS = 5;
 int8_t   avisoMostrado    = -1;          // -1 forzar repintado, 0 nada, 1 rojo, 2 amarillo
 uint32_t avisoMaxMostrado = 0;
 uint32_t retrasoEnCorte   = 0;           // máx. retraso con la mesa a velocidad estable (Reset lo borra)
 uint8_t  muestrasEstables = 0;           // muestras de velocidad seguidas sin cambio (cada 200 ms)
+
+// Prototipos explícitos (el generador automático del IDE falla con firmas largas o partidas)
+void drawButton(int x, int y, int w, int h, uint16_t fillColor, const char* text, uint16_t textColor);
+void repintadoLigero(float gradosMostrar, float mmActuales, float velocidadMMmin,
+                     int gradosXNum, int gradosY, int mmXNum, int mmY, int velXn, int velYn);
+void showCalculator(const char* title, float* target, int flashAddress, bool grados, int decimales);
 
 // UI
 struct MenuItem {
@@ -92,7 +105,7 @@ struct MenuItem {
 MenuItem menuItems[6] = {
   {"1. Grados por mm",        10,  10, 340, 40},
   {"2. Grados por pulsacion", 10,  60, 340, 40},
-  {"3. Velocidad Motor",      10, 110, 340, 40},
+  {"3. Motor",                10, 110, 340, 40},
   {"4. Sincronizar",          10, 160, 340, 40},
   {"5. Backlash",             10, 210, 340, 40},
   {"6. Pasos y Reduccion",    10, 260, 340, 40}
@@ -130,11 +143,16 @@ float inversionCadaMM = 0.0f;     // la ISR usa su equivalente en pulsos (invPul
 // === SETUP ===
 void setup() {
   Serial.begin(9600);
-  Serial.setInterruptPriority(2);   // por debajo de la regla (0) y del generador de pasos (1)
+  Serial.setInterruptPriority(3);   // por debajo de regla (0), pasos (1) y lazo SUAVE (2)
+  // Reloj de ciclos de CPU (84 MHz) para fechar los flancos de la regla
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  REG_DWT_CYCCNT = 0;
+  REG_DWT_CTRL  |= 1;               // CYCCNTENA
   setupPins();
   setupVariables();      // ANTES de la UI: el menú pinta valores guardados (INV)
   prepararKSync();
   recalcularVelocidadMax();
+  aplicarModo(modoSeguimiento >= 0.5f);
   setupEncoder();
   setupUI();
   setupTimers();
@@ -176,18 +194,42 @@ void prepararKSync() {
   noInterrupts();
   kEnt  = ent;
   kFrac = frac;
+  kPasosPulso = (float)k;          // la misma relación para el lazo SUAVE
   interrupts();
 }
 
-// Periodo mínimo entre pasos (velocidad máxima) a partir de rpm y micropasos.
+// Velocidad máxima y aceleración del motor a partir de rpm, rev/s² y micropasos.
 // Acotado a lo que da el hardware (STEP necesita tiempo en alto y en bajo).
 void recalcularVelocidadMax() {
-  float p = 60.0f * F_TIMER / (pasosPorVuelta * microstepping * velocidadMotor);   // ticks
+  const float pasosRev = pasosPorVuelta * microstepping;
+  float p = 60.0f * F_TIMER / (pasosRev * velocidadMotor);   // ticks (modo CLÁSICO)
   if (!(p >= PERIODO_MIN_HW_TICKS))  p = PERIODO_MIN_HW_TICKS;    // también NaN
   if (p > PERIODO_ARRANQUE_TICKS)    p = PERIODO_ARRANQUE_TICKS;
+  float vmax = (float)F_TIMER / p;                            // pasos/s (modo SUAVE, mismo límite)
+  float acel = aceleracionMotor * pasosRev;                   // pasos/s²
+  if (!(acel >= 100.0f)) acel = 100.0f;                       // también NaN
   noInterrupts();
   periodoMinTicks = (uint32_t)p;
+  velMaxPasosS    = vmax;
+  acelPasosS2     = acel;
   interrupts();
+}
+
+// Cambia entre CLÁSICO y SUAVE. Solo con SYNC apagado y el motor parado.
+bool aplicarModo(bool suave) {
+  if (syncActive) return false;
+  noInterrupts();
+  bool parado = (pasosPendientes == pasosDados) && velFisQ8 == 0;
+  if (parado) {
+    modoSuave       = suave;
+    pasosPendientes = pasosDados;
+    velFis          = 0;
+    velFisQ8        = 0;
+    faseNCO         = 0;
+    periodoTicks    = PERIODO_ARRANQUE_TICKS;
+  }
+  interrupts();
+  return parado;
 }
 
 // Inversión automática: mm -> pulsos enteros para la ISR, sin disparar un cambio al configurarla
@@ -211,8 +253,9 @@ void prepararBacklash() {
 // Tras cambiar la relación con SYNC activo: el objetivo pasa a ser la posición actual
 void realinearObjetivo() {
   noInterrupts();
-  pasosPendientes = pasosDados;
-  syncFrac        = 0x80000000UL;
+  pasosPendientes  = pasosDados;
+  syncFrac         = 0x80000000UL;
+  syncPrimerFlanco = true;          // como al activar: la mesa está entre dos lecturas
   interrupts();
 }
 
@@ -244,6 +287,12 @@ void setupVariables(){
 
   inversionCadaMM    = leerFloatFlash(FLASH_INVERSION_MM);
   if (isnan(inversionCadaMM)) inversionCadaMM = 0.0f;
+
+  aceleracionMotor   = leerFloatFlash(FLASH_ACELERACION);
+  if (isnan(aceleracionMotor) || aceleracionMotor <= 0) aceleracionMotor = 100.0f;
+
+  modoSeguimiento    = leerFloatFlash(FLASH_MODO);
+  if (isnan(modoSeguimiento)) modoSeguimiento = 0;
 
   gradosPorPaso = 360.0f / (pasosPorVuelta * microstepping * reduction);
 
@@ -287,11 +336,44 @@ void setupTimers() {
   NVIC_ClearPendingIRQ(TC3_IRQn);
   NVIC_EnableIRQ(TC3_IRQn);
   TC_Start(TC1, 0);
+
+  setupTimerControl();
 }
 
 void TC3_Handler() {
   TC1->TC_CHANNEL[0].TC_SR;   // leer SR borra el flag
   syncStepISR();
+}
+
+// Lazo del modo SUAVE: TC1 canal 1 (TC4_IRQn) a 2 kHz, prioridad 2
+void setupTimerControl() {
+  pmc_enable_periph_clk(ID_TC4);
+  TC_Configure(TC1, 1, TC_CMR_WAVE | TC_CMR_WAVSEL_UP_RC | TC_CMR_TCCLKS_TIMER_CLOCK1);  // 42 MHz
+  TC_SetRC(TC1, 1, CONTROL_TICKS);
+  TC1->TC_CHANNEL[1].TC_IER = TC_IER_CPCS;
+  TC1->TC_CHANNEL[1].TC_IDR = ~TC_IER_CPCS;
+  NVIC_SetPriority(TC4_IRQn, 2);               // por debajo de regla y generador
+  NVIC_ClearPendingIRQ(TC4_IRQn);
+  NVIC_EnableIRQ(TC4_IRQn);
+  TC_Start(TC1, 1);
+}
+
+void TC4_Handler() {
+  TC1->TC_CHANNEL[1].TC_SR;
+  controlSuave();
+}
+
+// Espera a que se levante el dedo (y 30 ms sin toque). Sin esto, la misma
+// pulsación que abre una pantalla "atraviesa" y pulsa lo que haya debajo en la
+// pantalla nueva, y una pulsación larga cuenta dos veces (p. ej. dos divisiones).
+void esperarSoltar() {
+  unsigned long libre = millis(), t0 = libre;
+  while (millis() - libre < 30 && millis() - t0 < 3000) {
+    TSPoint p = ts.getPoint();
+    pinMode(YP, OUTPUT);
+    pinMode(XM, OUTPUT);
+    if (p.z > MINPRESSURE && p.z < MAXPRESSURE) libre = millis();
+  }
 }
 
 // === MANEJADORES MULTITAREA ===
@@ -310,9 +392,9 @@ void handleUI() {
     // --- Toque en Calc. ---
     if (x > CALC_BTN_X && x < (CALC_BTN_X + CALC_BTN_W) &&
         y > CALC_BTN_Y && y < (CALC_BTN_Y + CALC_BTN_H)) {
-      showCalculator("Dientes (z)", &dientesZ, FLASH_DIENTES_Z, false);
-      showCalculator("Beta", &anguloHelice, FLASH_BETA, false);
-      showCalculator("Modulo(normal)", &modulo, FLASH_MODULO, false);
+      showCalculator("Dientes (z)", &dientesZ, FLASH_DIENTES_Z, false, 2);
+      showCalculator("Beta (grados)", &anguloHelice, FLASH_BETA, false, 2);
+      showCalculator("Modulo (normal)", &modulo, FLASH_MODULO, false, 2);
       showHelicoidal();  // calcula y muestra gradosPorMM / gradosPorPulsacion
       escribirFloatFlash(FLASH_GRADOS_MM,   gradosPorMM);
       escribirFloatFlash(FLASH_GRADOS_PULS, gradosPorPulsacion);
@@ -331,14 +413,14 @@ void handleUI() {
       if (syncActive) compensarHolgura(dirRegla);   // el motor invierte físicamente
       interrupts();
       drawDerIzqButton();              // feedback inmediato
-      delay(120);
+      esperarSoltar();                 // una pulsación = un cambio
       return;
     }
 
         // --- Toque en botón INV (mm) ---
     if (x > INTERVAL_BTN_X && x < (INTERVAL_BTN_X + INTERVAL_BTN_W) &&
         y > INTERVAL_BTN_Y && y < (INTERVAL_BTN_Y + INTERVAL_BTN_H)) {
-      showCalculator("Inversion en X(mm)", &inversionCadaMM, FLASH_INVERSION_MM, false);
+      showCalculator("Inversion en X(mm)", &inversionCadaMM, FLASH_INVERSION_MM, false, 2);
       prepararInversion();
       drawIntervalButton();
       delay(150);
@@ -353,7 +435,7 @@ void handleUI() {
         switch (i) {
           case 0:
             // Configurar grados por mm
-            showCalculator("Grados por mm", &gradosPorMM, FLASH_GRADOS_MM, true);
+            showCalculator("Grados por mm", &gradosPorMM, FLASH_GRADOS_MM, true, 4);
             /*Necesario para que si cambiamos los grados el motor no se vuelva loco*/
             prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
             realinearObjetivo();
@@ -361,14 +443,12 @@ void handleUI() {
             break;
           case 1:
             // Configurar grados por pulsacion
-            showCalculator("Grados por pulsacion", &gradosPorPulsacion, FLASH_GRADOS_PULS, true);
+            showCalculator("Grados por pulsacion", &gradosPorPulsacion, FLASH_GRADOS_PULS, true, 4);
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 2:
-            // Pantalla para configurar aceleracion
-            showCalculator("Velocidad Motor", &velocidadMotor, FLASH_VELOCIDAD_MOTOR, false);
-            recalcularVelocidadMax();
-            Serial.println(periodoMinTicks / TICKS_US);   // µs entre pasos a tope
+            // Motor: velocidad, aceleración, modo de seguimiento y prueba de aceleración
+            pantallaMotor();
             drawMenu();  // <-- repinta el menú al volver
             break;
           case 3:
@@ -380,13 +460,13 @@ void handleUI() {
             break;
           case 4:
             // Ajuste de backlash del divisor (en grados)
-            showCalculator("Backlash (pasos)", &backlashSteps, FLASH_BACKLASH, false);  // 2 decimales suele bastar
+            showCalculator("Backlash (pasos)", &backlashSteps, FLASH_BACKLASH, false, 2);
             prepararBacklash();
             drawMenu();   // repinta el menú al volver
             break;
           case 5:
-            showCalculator("MicroStepping", &microstepping, FLASH_MICROSTEPPING, false);  // Relacionado con el driver
-            showCalculator("Reduccion", &reduction, FLASH_REDUCTION, false);  // Relacionado con el divisor
+            showCalculator("MicroStepping", &microstepping, FLASH_MICROSTEPPING, false, 2);  // Relacionado con el driver
+            showCalculator("Reduccion", &reduction, FLASH_REDUCTION, false, 2);  // Relacionado con el divisor
             gradosPorPaso = 360.0 / (pasosPorVuelta * microstepping * reduction); // Recalculamos la relación
             prepararKSync();   // nueva relación pasos/pulso para la ISR de la regla
             if (syncActive) realinearObjetivo();
@@ -435,6 +515,7 @@ void mostrarPantallaSincronizacion() {
 
   drawButtons();
   avisoMostrado = -1;   // repintar el aviso de seguimiento en esta pantalla
+  estadoMostrado = 0xFFFFFFFF;   // y la línea de estado
 
   // Dibuja etiquetas fijas solo una vez
   tft.setTextSize(2);
@@ -447,6 +528,8 @@ void mostrarPantallaSincronizacion() {
   // Posición fija para números después de etiquetas
   int gradosXNum = valAreaX + 90;
   int mmXNum = valAreaX + 70;
+
+  esperarSoltar();   // que la pulsación del menú no active nada aquí
 
   while (true) {
     TSPoint p = ts.getPoint();
@@ -525,6 +608,7 @@ void mostrarPantallaSincronizacion() {
                 gradosXNum, gradosY, mmXNum, mmY, velX, velY);
 
     avisoSeguimiento();
+    lineaEstado();
 
     if (p.z > MINPRESSURE && p.z < MAXPRESSURE) {
       int x = map(p.y, TS_TOP, TS_BOT, 0, TFT_WIDTH);
@@ -541,6 +625,7 @@ void mostrarPantallaSincronizacion() {
           // lo mueve la ISR de la regla, pulso a pulso.
           noInterrupts();
           syncFrac     = 0x80000000UL;              // redondeo al paso más cercano
+          syncPrimerFlanco = true;                  // el primer flanco cuenta media lectura
           extremoRegla = encoderCount;              // referencia para detectar inversión de la regla
           syncActive   = true;
           interrupts();
@@ -554,7 +639,7 @@ void mostrarPantallaSincronizacion() {
         }
         // Feedback visual si quieres:
         drawButtons();
-        delay(150);   // el motor lo mueve Timer3: el delay ya no lo frena
+        esperarSoltar();   // una pulsación = un cambio (el motor lo mueve el timer)
         continue;
       }
 
@@ -565,7 +650,7 @@ void mostrarPantallaSincronizacion() {
         moverMotor(-gradosPorPulsacion); // Movemos el motor los grados por pulsación configurados
         Serial.println(String("Grados Pulsacion: ") + gradosPorPulsacion);
         drawButtons();
-        delay(200);
+        esperarSoltar();   // una pulsación = una división
         continue;
       }
 
@@ -575,7 +660,7 @@ void mostrarPantallaSincronizacion() {
 
         moverMotor(gradosPorPulsacion);// Movemos el motor los grados por pulsación configurados
         drawButtons();
-        delay(200);
+        esperarSoltar();   // una pulsación = una división
         continue;
       }
 
@@ -588,17 +673,18 @@ void mostrarPantallaSincronizacion() {
         encoderReferencia     = encoderCount;
         pasosRefFisico        = pasosFisicosAcum;
         ultimoIndiceInversion = 0;    // mm = 0: sin inversión automática espuria al resetear
+        erroresRegla          = 0;
         interrupts();
         retrasoEnCorte = 0;           // nueva pasada: se olvida el aviso de seguimiento
 
         drawButtons();
-        delay(200);
+        esperarSoltar();
         continue;
       }
 
       //BOTON SALIR
       if (x >= btnExitX && x <= (btnExitX + btnExitW) && y >= btnExitY && y <= (btnExitY + btnExitH)) {
-        delay(200);
+        esperarSoltar();
         return;
       }
     }
@@ -621,19 +707,25 @@ void updateStatus() {
   // Actualizaciones a pantalla o debugging
 }
 
-char inputDigits[6] = {'_', '_', '_', '.', '_', '_'};
+char inputDigits[8];           // 3 enteros + '.' + 2 o 4 decimales
+int numDigitos = 6;
 int cursorPos = 0;
 
-void showCalculator(const char* title, float* target, int flashAddress, bool grados) {
-  int entero = (int)(*target);
-  int decimal = (int)((*target - entero) * 100 + 0.5); // redondeo
+// Teclado numérico. 'grados': exige 0 < valor <= 360. 'decimales': 2 o 4.
+void showCalculator(const char* title, float* target, int flashAddress, bool grados, int decimales) {
+  const long escala = (decimales == 4) ? 10000L : 100L;
+  numDigitos = 4 + decimales;
+  float v0 = *target;
+  if (isnan(v0) || v0 < 0) v0 = 0;
+  long total = lroundf(v0 * escala);
+  if (total > 1000L * escala - 1) total = 1000L * escala - 1;   // máximo 999.99(99)
+  long entero = total / escala, decimal = total % escala;
 
   inputDigits[0] = '0' + (entero / 100) % 10;
   inputDigits[1] = '0' + (entero / 10) % 10;
   inputDigits[2] = '0' + (entero % 10);
   inputDigits[3] = '.';
-  inputDigits[4] = '0' + (decimal / 10);
-  inputDigits[5] = '0' + (decimal % 10);
+  for (int i = numDigitos - 1; i >= 4; i--) { inputDigits[i] = '0' + decimal % 10; decimal /= 10; }
   cursorPos = 0;
 
   // UI fija
@@ -687,21 +779,23 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
     TFT_CYAN
   );
 
-  // Mostrar valor inicial
+  // Mostrar valor inicial (24 px por carácter a tamaño 4)
   auto drawValue = [&]() {
-    int startX = 40 + (280 - 144) / 2;  // Posición centrada entre flechas
+    int ancho  = numDigitos * 24;
+    int startX = 40 + (280 - ancho) / 2;  // Posición centrada entre flechas
     int startY = 50;
-    tft.fillRect(startX, startY, 144, 32, TFT_BLACK);
+    tft.fillRect(startX, startY, ancho, 32, TFT_BLACK);
 
     tft.setCursor(startX, startY);
     tft.setTextSize(4);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < numDigitos; i++) {
       tft.setTextColor(i == cursorPos ? TFT_YELLOW : TFT_GREEN);
       tft.print(inputDigits[i]);
     }
   };
 
   drawValue();
+  esperarSoltar();   // que la pulsación que abrió el teclado no teclee nada
 
   // Bucle
   while (true) {
@@ -717,7 +811,7 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
       if (x >= okX && x <= (okX + okW) && y >= okY && y <= (okY + okH)) {
         // Código para aceptar el valor...
         String result = "";
-        for (int i = 0; i < 6; i++) result += inputDigits[i];
+        for (int i = 0; i < numDigitos; i++) result += inputDigits[i];
         if (strchr(result.c_str(), '_') == nullptr) {  // no hay campos vacíos
           float val = result.toFloat();
           if(grados){
@@ -730,11 +824,13 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
             escribirFloatFlash(flashAddress, val);
           }
         }
+        esperarSoltar();
         return;
       }
 
       // EXIT botón táctil
       if (x >= exitX && x <= (exitX + exitW) && y >= exitY && y <= (exitY + exitH)) {
+        esperarSoltar();
         return;
       }
 
@@ -745,18 +841,18 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
           do { cursorPos--; } while (cursorPos == 3 && cursorPos > 0);
           drawValue();
         }
-        delay(200);
+        esperarSoltar();
         continue;
       }
 
       // Flecha derecha dibujada en x ~320, y ~66
       // Amplía zona táctil a un rectángulo 80x60, centrado aprox en esa área:
       if (x >= 280 && x <= 360 && y >= 40 && y <= 100) {
-        if (cursorPos < 5) {
-          do { cursorPos++; } while (cursorPos == 3 && cursorPos < 5);
+        if (cursorPos < numDigitos - 1) {
+          do { cursorPos++; } while (cursorPos == 3 && cursorPos < numDigitos - 1);
           drawValue();
         }
-        delay(200);
+        esperarSoltar();
         continue;
       }
 
@@ -768,14 +864,14 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
         int by = 120 + row * 45;
         if (x > bx && x < (bx + 80) && y > by && y < (by + 40)) {
           char c = labels[i][0];
-          if (c >= '0' && c <= '9' && cursorPos < 6) {
+          if (c >= '0' && c <= '9' && cursorPos < numDigitos) {
             inputDigits[cursorPos] = c;
             // Avanzar automáticamente
             do {
               cursorPos++;
-            } while (cursorPos == 3 && cursorPos < 6);
+            } while (cursorPos == 3 && cursorPos < numDigitos);
             drawValue();
-          } else if (c == '<') {
+          } else if (c == '<' && cursorPos < numDigitos) {
             inputDigits[cursorPos] = '_';
             drawValue();
           }
@@ -783,7 +879,7 @@ void showCalculator(const char* title, float* target, int flashAddress, bool gra
         }
       }
 
-      delay(200);
+      esperarSoltar();   // una pulsación = una cifra
     }
   }
 }
@@ -931,6 +1027,191 @@ void avisoSeguimiento() {
   tft.print(txt);
 }
 
+// --- Línea de estado (pantalla SYNC): modo, avance máximo y errores de regla ---
+// Avance máximo: la velocidad de mesa a la que el motor llega a su máximo con
+// los grados/mm actuales. Por encima, el divisor NO puede seguir (aviso rojo).
+// Un error de regla es una transición imposible (A y B cambian a la vez): ruido
+// eléctrico (variador, cables del motor) o flancos demasiado rápidos. Cada uno
+// puede ser un pulso perdido, es decir, un error PERMANENTE de sincronismo.
+void lineaEstado() {
+  static unsigned long ultimo = 0;
+  unsigned long ahora = millis();
+  if (ahora - ultimo < 250) return;
+  ultimo = ahora;
+  uint32_t err = erroresRegla;
+  float k = kPasosPulso;
+  uint32_t avanceMax = (k > 0) ? (uint32_t)(60.0f * velMaxPasosS / (PULSOS_POR_MM * k)) : 0;   // mm/min
+  uint32_t clave = (err << 1) ^ (avanceMax << 12) ^ (modoSuave ? 1 : 0);
+  if (clave == estadoMostrado) return;
+  estadoMostrado = clave;
+
+  tft.fillRect(0, 4, TFT_WIDTH, 20, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(modoSuave ? TFT_CYAN : TFT_WHITE, TFT_BLACK);
+  tft.setCursor(60, 6);
+  tft.print(modoSuave ? "SUAVE" : "CLASICO");
+  char txt[40];
+  if (err) {
+    snprintf(txt, sizeof(txt), "ERRORES REGLA: %lu", (unsigned long)err);
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+  } else if (avanceMax) {
+    snprintf(txt, sizeof(txt), "Avance max %lu mm/min", (unsigned long)avanceMax);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  } else {
+    txt[0] = 0;
+  }
+  tft.setCursor(160, 6);
+  tft.print(txt);
+}
+
+// =====================================================================
+//  Menú MOTOR: velocidad, aceleración, modo de seguimiento, prueba
+// =====================================================================
+void pantallaMotor() {
+  const int bx = 10, bw = 300, bh = 50;
+  const int yVel = 50, yAcel = 110, yModo = 170, yPrueba = 230;
+  const int sx = 330, sy = 230, sw = 140, sh = 50;
+  const char* aviso = "";
+
+  while (true) {
+    // --- Pintado ---
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_WHITE);
+    tft.setCursor(10, 15);
+    tft.print("MOTOR");
+
+    char txt[40];
+    snprintf(txt, sizeof(txt), "Velocidad: %.0f rpm", velocidadMotor);
+    drawButton(bx, yVel, bw, bh, TFT_DARKGREY, txt, TFT_WHITE);
+    snprintf(txt, sizeof(txt), "Acel.: %.0f rev/s2", aceleracionMotor);
+    drawButton(bx, yAcel, bw, bh, TFT_DARKGREY, txt, TFT_WHITE);
+    drawButton(bx, yModo, bw, bh, modoSuave ? TFT_CYAN : TFT_ORANGE,
+               modoSuave ? "Modo: SUAVE" : "Modo: CLASICO", TFT_BLACK);
+    drawButton(bx, yPrueba, bw, bh, TFT_DARKGREY, "Prueba aceleracion", TFT_WHITE);
+    drawButton(sx, sy, sw, sh, TFT_RED, "Salir", TFT_BLACK);
+
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_YELLOW);
+    tft.setCursor(sx, yVel);
+    tft.print(aviso);
+    tft.setTextColor(TFT_WHITE);
+    tft.setCursor(sx, yAcel);   tft.print("CLASICO: rampa de siempre");
+    tft.setCursor(sx, yAcel + 12); tft.print("SUAVE: sigue la velocidad");
+    tft.setCursor(sx, yAcel + 24); tft.print("de la regla, sin tirones");
+    tft.setCursor(sx, yAcel + 36); tft.print("(usa la aceleracion)");
+
+    // --- Espera un toque ---
+    esperarSoltar();
+    int x = 0, y = 0;
+    while (true) {
+      TSPoint p = ts.getPoint();
+      pinMode(YP, OUTPUT);
+      pinMode(XM, OUTPUT);
+      if (p.z > MINPRESSURE && p.z < MAXPRESSURE) {
+        x = map(p.y, TS_TOP, TS_BOT, 0, TFT_WIDTH);
+        y = map(p.x, TS_LEFT, TS_RT, TFT_HEIGHT, 0);
+        break;
+      }
+    }
+    esperarSoltar();
+    aviso = "";
+    bool enX = (x >= bx && x <= bx + bw);
+
+    if (enX && y >= yVel && y <= yVel + bh) {
+      showCalculator("Velocidad Motor (rpm)", &velocidadMotor, FLASH_VELOCIDAD_MOTOR, false, 2);
+      recalcularVelocidadMax();
+    } else if (enX && y >= yAcel && y <= yAcel + bh) {
+      showCalculator("Aceleracion (rev/s2)", &aceleracionMotor, FLASH_ACELERACION, false, 2);
+      if (!(aceleracionMotor > 0)) { aceleracionMotor = 100.0f; escribirFloatFlash(FLASH_ACELERACION, aceleracionMotor); }
+      recalcularVelocidadMax();
+    } else if (enX && y >= yModo && y <= yModo + bh) {
+      bool nuevo = !modoSuave;
+      if (syncActive)               aviso = "Apaga SYNC para cambiar";
+      else if (!aplicarModo(nuevo)) aviso = "Espera a que pare el motor";
+      else {
+        modoSeguimiento = nuevo ? 1.0f : 0.0f;
+        escribirFloatFlash(FLASH_MODO, modoSeguimiento);
+      }
+    } else if (enX && y >= yPrueba && y <= yPrueba + bh) {
+      if (!modoSuave)      aviso = "La prueba es del modo SUAVE";
+      else if (syncActive) aviso = "Apaga SYNC para la prueba";
+      else                 pruebaAceleracion();
+    } else if (x >= sx && x <= sx + sw && y >= sy && y <= sy + sh) {
+      return;
+    }
+  }
+}
+
+// --- Prueba de aceleración (modo SUAVE, SYNC apagado) ---
+// 5 idas y vueltas de 10 vueltas de MOTOR con la aceleración configurada.
+// Haz una marca en el eje del motor o en el acoplamiento (no en el divisor: la
+// holgura del sinfín confundiría la medida). Si al terminar la marca no está
+// exactamente donde empezó, el motor ha perdido pasos: baja la aceleración.
+// Lo seguro es usar el 50-60 % de la máxima que no pierde pasos.
+void pruebaAceleracion() {
+  const int  CICLOS = 5;
+  const long amplitud = lroundf(10.0f * pasosPorVuelta * microstepping);
+
+  long origen;
+  noInterrupts(); origen = pasosPendientes; interrupts();
+
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(10, 10);  tft.print("PRUEBA DE ACELERACION");
+  tft.setCursor(10, 40);  tft.print("Marca el eje del MOTOR antes.");
+  char txt[48];
+  snprintf(txt, sizeof(txt), "%.0f rev/s2, 10 vueltas x %d", aceleracionMotor, CICLOS);
+  tft.setCursor(10, 70);  tft.print(txt);
+  tft.setCursor(10, 280); tft.print("Toca la pantalla para parar");
+  esperarSoltar();   // el toque que la arranca no debe cancelarla
+
+  bool cancelada = false;
+  for (int c = 0; c < 2 * CICLOS && !cancelada; c++) {
+    long destino = (c % 2 == 0) ? origen + amplitud : origen;
+    noInterrupts(); pasosPendientes = destino; interrupts();
+    snprintf(txt, sizeof(txt), "Ciclo %d de %d   ", c / 2 + 1, CICLOS);
+    tft.setCursor(10, 130); tft.print(txt);
+
+    // Espera a que llegue y pare (máx. 30 s por movimiento)
+    unsigned long t0 = millis();
+    while (millis() - t0 < 30000UL) {
+      TSPoint p = ts.getPoint();
+      pinMode(YP, OUTPUT);
+      pinMode(XM, OUTPUT);
+      if (p.z > MINPRESSURE && p.z < MAXPRESSURE) { cancelada = true; break; }
+      long dados; int32_t v;
+      noInterrupts(); dados = pasosDados; v = velFisQ8; interrupts();
+      if (dados == destino && v == 0) break;
+    }
+  }
+
+  // Siempre vuelve al origen
+  noInterrupts(); pasosPendientes = origen; interrupts();
+  unsigned long t0 = millis();
+  while (millis() - t0 < 30000UL) {
+    long dados; int32_t v;
+    noInterrupts(); dados = pasosDados; v = velFisQ8; interrupts();
+    if (dados == origen && v == 0) break;
+    delay(5);
+  }
+
+  tft.setCursor(10, 160);
+  tft.print(cancelada ? "Cancelada. De vuelta al origen." : "Terminada.");
+  tft.setCursor(10, 190); tft.print("La marca debe estar EXACTA.");
+  tft.setCursor(10, 220); tft.print("Si no: baja la aceleracion.");
+  tft.setCursor(10, 280); tft.print("Toca para volver            ");
+  esperarSoltar();   // si se canceló tocando, que ese toque no salga también
+  while (true) {
+    TSPoint p = ts.getPoint();
+    pinMode(YP, OUTPUT);
+    pinMode(XM, OUTPUT);
+    if (p.z > MINPRESSURE && p.z < MAXPRESSURE) break;
+  }
+  esperarSoltar();
+}
+
 // Repitamos en cada iteración una cosa, para no saturar la cpu.
 void repintadoLigero(float gradosMostrar, float mmActuales, float velocidadMMmin,
                      int gradosXNum, int gradosY, int mmXNum, int mmY, int velXn, int velYn)
@@ -1056,11 +1337,13 @@ void showHelicoidal()
   const float mt = moduloEsNormal ? (modulo / (cb != 0.0f ? cb : 1.0f)) : modulo;
 
   // Diámetros
+  const float mn          = moduloEsNormal ? modulo : modulo * cb;   // módulo normal
   const float d_primitivo = mt * dientesZ;        // d = m_t * Z
-  const float d_exterior  = d_primitivo + 2.0f * mt;   // ~ d + 2 m_t  (aprox. estándar)
+  const float d_exterior  = d_primitivo + 2.0f * mn;   // addendum = m_n
 
-  // Lead y derivadas
-  const float lead = (fabs(tb) > 1e-9) ? (PI * d_primitivo * tb) : 0.0f;  // mm/vuelta
+  // Avance de la hélice (β desde el eje): tan β = π·d / L  ->  L = π·d / tan β.
+  // β = 0 (recto): avance infinito -> 0 °/mm (el divisor no gira con la mesa).
+  const float lead = (fabs(tb) > 1e-6) ? (PI * d_primitivo / tb) : 0.0f;  // mm/vuelta
   gradosPorMM = (lead != 0.0f) ? (360.0f / lead) : 0.0f;      // deg/mm
   gradosPorPulsacion = (dientesZ != 0) ? (360.0f / dientesZ) : 0.0f;
 
@@ -1084,7 +1367,8 @@ void showHelicoidal()
 
   tft.setCursor(x, y);           tft.print("Diametro Primitivo (mm): ");        tft.print(d_primitivo, 3);          y += dy;
   tft.setCursor(x, y);           tft.print("Diametro Exterior  (mm): ");        tft.print(d_exterior, 3);           y += dy;
-  tft.setCursor(x, y);           tft.print("Avance x Vuelta (mm/v):  ");       tft.print(lead, 4);                 y += dy + 6;
+  tft.setCursor(x, y);           tft.print("Avance x Vuelta (mm/v):  ");
+  if (lead != 0.0f) tft.print(lead, 2); else tft.print("infinito (recto)");                                  y += dy + 6;
 
   tft.setCursor(x, y);           tft.print("grados / mm:         ");        tft.print(gradosPorMM, 6);          y += dy;
   tft.setCursor(x, y);           tft.print("grados / pulsacion:  ");        tft.print(gradosPorPulsacion, 6);      y += dy + 8;
@@ -1095,6 +1379,7 @@ void showHelicoidal()
 
   // --- Esperar toque para salir (usa tu mismo esquema de touch) ---
   // Ajusta 'ts', 'TSPoint', MINPRESSURE, MAXPRESSURE a lo que ya usas en tu código.
+  esperarSoltar();
   while (true) {
     TSPoint p = ts.getPoint();
 

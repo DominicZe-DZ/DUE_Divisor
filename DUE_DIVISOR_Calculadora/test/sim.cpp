@@ -40,6 +40,8 @@ void pinStep(bool alto) {
 void pinDir(bool alto) { if (alto != dir) tDir = t; dir = alto; }
 void programarSiguiente(uint32_t ticks) { tTimer = t + ticks; }
 uint8_t leerEncoderAB() { return encAB; }
+uint32_t relojCiclos() { return (uint32_t)(t * 2); }      // CPU a 84 MHz = 2 ticks de 42 MHz
+static int64_t tControl = 0;                              // lazo SUAVE (TC4) cada CONTROL_TICKS
 
 // ---------------- Regla simulada ----------------
 static const uint8_t GRAY[4] = {0b00, 0b01, 0b11, 0b10};   // sentido + según QDEC
@@ -58,11 +60,12 @@ static void correr(double seg, double mmMin) {
   const int     d    = mmMin > 0 ? 1 : -1;
   while (t < fin) {
     int64_t tEnc = rate > 0 ? t + (int64_t)std::ceil((1.0 - fase) / rate) : INT64_MAX;
-    int64_t tn   = std::min(std::min(tTimer, tEnc), fin);
+    int64_t tn   = std::min(std::min(std::min(tTimer, tEnc), tControl), fin);
     if (rate > 0) fase += (tn - t) * rate;
     t = tn;
     if (t == tEnc) { moverRegla(d); fase = std::max(0.0, fase - 1.0); }
     if (t == tTimer) { llamadasISR++; syncStepISR(); }
+    if (t == tControl) { tControl += CONTROL_TICKS; controlSuave(); }
   }
 }
 // La mesa acelera/frena de forma lineal de v0 a v1 mm/min en 'seg' segundos
@@ -89,6 +92,8 @@ static void reiniciar() {
   backlashPasosSync = 0; dirRegla = 0; extremoRegla = 0;
   invPulsos = 0; ultimoIndiceInversion = 0; invCambio = false;
   retrasoActual = retrasoMax = 0;
+  tControl = 0; modoSuave = false; velFis = 0; velFisQ8 = 0; faseNCO = 0; ultimoIntervalo = 0;
+  histTotal = 0; erroresRegla = 0;
   periodoMinTicks = 375 * TICKS_US;    // 400 rpm, micropaso 2
 }
 static void ponerK(double k) {

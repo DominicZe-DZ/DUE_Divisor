@@ -12,7 +12,123 @@ en el divisor. **Prioridad 1: que el divisor siga a la regla.**
 |---|---|---|
 | `dad7172` | v1 original | **Probada en máquina** |
 | `bbbaf33` | v2: objetivo SYNC en la ISR de la regla, punto fijo, registros PIO | Sin probar |
-| v3 (este) | Núcleo de tiempo real separado (`nucleo.h`), un solo generador de pasos | Sin probar en máquina; compilada para el Due y simulada en PC |
+| `88341f6` | v3: núcleo de tiempo real separado (`nucleo.h`), un solo generador de pasos | Sin probar en máquina |
+| v4 (rama `v4-seguimiento-suave`) | Seguimiento SUAVE seleccionable, calculadora corregida, aceleración configurable, errores de regla | Sin probar en máquina; compilada para el Due y probada en PC con el sketch real (12 escenarios, 89 comprobaciones) |
+
+---
+
+## v4: seguimiento SUAVE
+
+### Qué cambia para el usuario
+
+- **Menú "3. Motor"** (antes "Velocidad Motor"):
+  - **Velocidad** (rpm).
+  - **Aceleración** (rev/s²). Solo la usa el modo SUAVE.
+  - **Modo: CLÁSICO / SUAVE.** Se guarda en memoria.
+  - **Prueba de aceleración.**
+- **Modo CLÁSICO:** el de siempre (todo/nada con la rampa original). Es el modo por defecto.
+- **Modo SUAVE:** el divisor gira a la velocidad de la regla × grados/mm y solo corrige el error
+  pequeño que quede. Nunca pide al motor más aceleración que la configurada, también en los
+  movimientos manuales, al apagar SYNC en marcha y al recoger la holgura.
+- **Pantalla SYNC, línea de arriba:**
+  - el modo activo;
+  - el **avance máximo** que admite la configuración. Por encima, el motor no llega y sale el
+    aviso rojo. Por ejemplo, con 3 °/mm, micropaso 2, reducción 90 y 400 rpm son 533 mm/min;
+  - **ERRORES REGLA** si la regla da transiciones imposibles (ruido). Se borra con Reset.
+- **Calculadora helicoidal corregida:**
+  - avance `π·d / tan β` (antes `π·d·tan β`: con β = 20° tallaba una hélice de 70°);
+  - diámetro exterior `d + 2·mn`;
+  - β = 0 → 0 °/mm.
+- **Grados/mm y grados/pulsación con 4 decimales** (0,6532 °/mm; 360/37 = 9,7297°).
+
+### Primeros pasos en la máquina con el modo SUAVE
+
+1. Menú Motor → **Modo: SUAVE**.
+2. **Medir la aceleración:**
+   - Haz una marca en el **eje del motor** o en el acoplamiento, no en el divisor: la holgura del
+     sinfín confundiría la medida.
+   - Lanza **Prueba aceleración**: 5 idas y vueltas de 10 vueltas de motor.
+   - Si la marca vuelve exacta, sube la aceleración y repite. Cuando deje de volver exacta, ese es
+     el límite: configura el **50–60 %** de ese valor.
+3. Probar SYNC como siempre: lento, ida y vuelta, y comprobar que el DRO vuelve a 0.
+4. Pasada real con avance automático: mirar que no quede el aviso amarillo.
+
+El modo CLÁSICO sigue disponible tal cual. Para comparar, cambia de modo con SYNC apagado y el
+motor parado; si no, la pantalla avisa.
+
+### Cómo funciona el modo SUAVE
+
+```
+ Regla X ──► encoderISR()   [prioridad 0]  cuenta, objetivo (punto fijo), backlash, INV,
+                                           y marca de tiempo de cada flanco (DWT, 84 MHz)
+ TC4 2 kHz ► controlSuave() [prioridad 2]  velocidad de la regla (pendiente entre flancos)
+                                           -> velocidad del motor = regla x pasos/pulso
+                                              + min(Kp·e, sqrt(2·a·e))      (corrección)
+                                           limitada a la aceleración configurada
+ TC3 ──────► generadorSuave() [prioridad 1] oscilador numérico: integra la velocidad y da
+                                           el paso al pasar por medio paso (redondeo)
+```
+
+`controlSuave()` es la única parte con `float`. Está estimado en unos 3.400 ciclos por tick
+(~6–8 % de CPU) por recuento de operaciones del código ARM; **no está medido en el Due**.
+
+### Fallos encontrados y corregidos en v4 gracias al banco del sistema
+
+| Fallo | Desde | Arreglo |
+|---|---|---|
+| La pulsación que abre una pantalla "atraviesa" y pulsa lo que hay debajo en la nueva (p. ej. "5. Backlash" tecleaba un 2) | v1 | `esperarSoltar()` al entrar en cada pantalla |
+| Una pulsación larga en las flechas daba varias divisiones; en DER/IZQ, varios cambios | v1 | Una pulsación = una acción (espera a soltar) |
+| `'<'` con el cursor al final del campo escribía fuera del array de cifras | v1 | Comprobación de límite |
+| Al activar SYNC, desfase de 0 a 1 lectura de regla (siempre por delante) | v1 | El primer flanco cuenta media lectura: queda centrado (±0,5) |
+| (SUAVE, durante el desarrollo) el lazo usaba la fase del generador con hasta 1 ms de retraso | – | Se proyecta al instante actual |
+| (SUAVE, durante el desarrollo) la parada final superaba la aceleración configurada | – | El asentamiento mira la velocidad de antes del tick |
+
+### Banco de pruebas del sistema (`test/sistema/`)
+
+Compila **el `.ino` real** en el PC contra un Due simulado (pantalla, táctil, flash y timers en
+`stubs/`). Simula:
+
+- una mesa de fresadora: avance automático con escalones de palanca, rizado de ±5 % y carga;
+  rápido; volante;
+- la regla en cuadratura;
+- los pines STEP/DIR.
+
+Un "operador" pulsa la pantalla y comprueba lo que se ve, lo que queda en la flash y lo que hace
+el motor frente a la posición **verdadera** de la mesa.
+
+```
+cd DUE_DIVISOR_Calculadora/test/sistema && ./probar.sh     # g++ y python3
+```
+
+| Escenario | Qué prueba |
+|---|---|
+| memoria / reinicio | Flash vacía → valores por defecto; configurar todo desde la pantalla; "apagar y encender"; OK sin cambios no escribe; EXIT; > 360 rechazado |
+| calculadora | z30 mn2 β20° → 0,6532 °/mm, 551,1 mm/vuelta, Ø ext 67,851; β = 0 |
+| sync_suave / sync_clasico | 4 ángulos (0,25 – 3 °/mm) × 4 velocidades (100 – 900 mm/min) × DER/IZQ |
+| transiciones | Rápido 1385 ida y vuelta; mando de velocidad girado en pleno corte; caída por carga; volante |
+| backlash_inv | Holgura de 12 pasos ida y vuelta; inversión automática cada 10 mm |
+| manual | Flechas en los dos modos; pulsación larga |
+| seguridad | Cambio de modo bloqueado con SYNC o con el motor en marcha; grados/mm cambiado con SYNC y mesa en marcha; SYNC apagado a 600 mm/min |
+| prueba_acel | La prueba del menú vuelve exacta al origen con la aceleración configurada |
+| ruido | Flancos perdidos → contador y aviso; Reset lo borra |
+| avisos | Aviso rojo en arranque brusco, sin aviso amarillo |
+
+Resultados (micropaso 2, reducción 90, aceleración 150 rev/s², mesa con ±5 % de rizado):
+
+| | CLÁSICO | SUAVE |
+|---|---|---|
+| Tiempo hasta sincronizar tras la palanca | 0,2–0,35 s (≤ 5 mm de mesa) con ≤ 0,65 °/mm; con 1,5–3 °/mm no llega a estabilizarse (oscila ±2–3 pasos) | **≤ 130 ms (≤ 1,7 mm)** |
+| Error en el corte (vs. posición verdadera de la mesa) | hasta 0,029° | **≤ 0,013°** (1 paso + media lectura de regla) |
+| Rizado de velocidad del divisor | 3–48 % | **≈ 4 %** (el de la mesa) |
+| Aceleración pedida al motor | hasta ~1.500 rev/s² | ≤ 40 rev/s² en SYNC; ≤ 150 (lo configurado) en manual |
+| Volante (tirones e inversiones) | – | ≤ 0,016° |
+| Rápido 1385 mm/min | – | ≤ 0,0075° estable, en su sitio al volver |
+
+**Limitaciones:** el banco no simula la inercia ni la resonancia del motor, ni el ruido real del
+táctil. Compara algoritmos y prueba la lógica completa del firmware; la última palabra la tiene
+la máquina.
+
+---
 
 ## Arquitectura v3
 

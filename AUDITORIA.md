@@ -180,6 +180,10 @@ Un pulso perdido o inventado es un error **permanente** de sincronismo y de DRO.
 
 ## Plan propuesto (por impacto / riesgo)
 
+> **Estado:** los puntos 1–4 están hechos en la rama `v4-seguimiento-suave`, probados en el PC
+> con el sketch real (ver README, sección v4). Falta probarlos en la máquina. Los puntos 5–6 son
+> de hardware.
+
 | # | Cambio | Impacto | Riesgo | Esfuerzo |
 |---|---|---|---|---|
 | 1 | **Corregir la calculadora** (avance, diámetro exterior) y 4 decimales en grados/mm | Piezas correctas | Bajo | Bajo |
