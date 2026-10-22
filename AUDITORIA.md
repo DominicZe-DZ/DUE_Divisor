@@ -1,9 +1,8 @@
 # Auditoría: cómo conseguir el mejor movimiento del divisor
 
-Objetivo: que el divisor siga a la regla X con el giro más suave y preciso que permita el PAP.
-Base: v3 (`88341f6`). Las cifras salen de `DUE_DIVISOR_Calculadora/test/comparativa.cpp`,
-un banco que simula la mesa como en uso real (acelera en vacío 0,3 s y corta 3 s a velocidad
-constante) con micropaso 2 y 16, reducción 90 y 1,2 °/mm.
+Objetivo: **fluidez máxima del divisor sin perder el sincronismo con la regla X**, con la mesa
+movida a mano (volante) o por el avance automático, que arranca y para de golpe.
+Base: v3 (`88341f6`). Las cifras salen de `DUE_DIVISOR_Calculadora/test/comparativa.cpp`.
 
 ```
 cd DUE_DIVISOR_Calculadora && g++ -std=c++17 -O2 -o comparativa test/comparativa.cpp && ./comparativa
@@ -32,70 +31,111 @@ hélice sale de 19,91° en lugar de 20°. Hacen falta 4 decimales para los grado
 
 ---
 
-## 1. El seguimiento todo/nada es lo que más limita la suavidad
+## 1. Cómo se mueve de verdad la mesa
 
-El generador actual (v1, v2 y v3) corre hacia el objetivo y para cuando lo alcanza. La posición
-media es buena, pero la **velocidad instantánea** del motor oscila mucho.
+Avances automáticos habituales en fresadoras (tipo Align AL-310 y sus clones):
 
-**Feedforward de velocidad**: un lazo a 2 kHz estima la velocidad de la regla a partir del tiempo
-entre pulsos. Manda al motor esa velocidad multiplicada por k y corrige solo el error de posición
-pequeño (proporcional). La velocidad mandada se limita por aceleración en rev/s².
+- Motor de ~200 rpm con reductora sobre el husillo, **en lazo abierto**.
+- Avance de trabajo hasta ~965 mm/min y retroceso rápido de ~1385 mm/min.
+- Palanca de dirección (marcha, inversión, paro), botón de rápido y potenciómetro de velocidad.
+  Los listados no mencionan arranque suave: la mesa pasa de 0 a la velocidad en lo que tardan en
+  embalarse el motor y la mesa (decenas de ms).
+- Al ser lazo abierto, la velocidad cae con la carga del corte, y a velocidad mínima puede llegar
+  a calarse.
+- Con el volante: tirones, paradas e inversiones.
 
-### Mesa perfecta
+El banco simula exactamente eso:
+- **palanca:** escalón de velocidad, con τ = 15 ms;
+- **rizado:** ±5 % de velocidad a 10 Hz;
+- **carga:** caída del 15 % durante el corte;
+- **rápido:** 1385 mm/min, y luego retroceso;
+- **volante:** tirones, paradas e inversión;
+- **regla:** ruido en el instante de los flancos.
 
-| Micro | mm/min | Algoritmo | Error en corte | Error al acelerar | Rizado | Intervalo entre pasos (ideal) | Aceleración pedida |
+Divisor de la simulación: micropaso 2, reducción 90 y un helicoidal real (z30, mn 2, β 20° →
+0,6532 °/mm).
+
+**Consecuencia:** en un escalón de la mesa, un PAP con aceleración limitada **no puede** seguir al
+instante. Perder sincronismo un momento es inevitable. Lo que el algoritmo sí debe garantizar:
+
+1. Recuperar en el **mínimo tiempo** que permita el motor.
+2. **No pedir al motor más de lo que da.** Un paso perdido es un error **permanente** que nadie
+   detecta, porque el divisor no tiene encoder y el DRO cuenta pasos mandados. Un retraso medido,
+   en cambio, se recupera y se avisa en pantalla.
+3. Con la mesa a velocidad constante, **girar a velocidad constante**, sin tirones.
+
+## 2. El algoritmo de seguimiento es el cuello de botella
+
+**A, actual (v1–v3).** Objetivo = k·pulsos. El generador corre hacia el objetivo y para al llegar
+(todo/nada), con la rampa original.
+
+**C, propuesto.** Un lazo de control a 2 kHz estima la velocidad de la regla a partir del tiempo
+entre flancos y manda al motor esa velocidad × k (*feedforward*). Encima suma una corrección de
+posición `min(Kp·|e|, √(2·a·|e|))`, que recupera lo más rápido posible sin pasarse. Toda la
+velocidad mandada se limita a la aceleración **a** del motor, en rev/s², configurable.
+
+Resultados (micropaso 2; 1 paso = 0,01°):
+
+| Escenario | Algoritmo | Retraso máx. | Recuperación | Sobrepaso | Error en corte | Rizado | Aceleración pedida |
 |---|---|---|---|---|---|---|---|
-| 2 | 300 | actual | 0,0061° | 0,025° | **40 %** | 840–2480 µs (1667) | 1.186 rev/s² |
-| 2 | 300 | feedforward | 0,0011° | 0,013° | **1 %** | 1652–1683 µs | 11 rev/s² |
-| 2 | 600 | actual | 0,0102° | **0,357°** | 20 % | 435–1265 µs (833) | 4.436 rev/s² |
-| 2 | 600 | feedforward | 0,0011° | 0,016° | 0 % | 827–838 µs | 28 rev/s² |
-| 16 | 300 | actual | 0,0069° | 0,436° | **91 %** | 67–768 µs (208) | **13.994 rev/s²** |
-| 16 | 300 | feedforward | **0,0001°** | 0,011° | 0 % | 208–209 µs | 36 rev/s² |
+| Avance 300 mm/min | A actual | 0,015° | – | 0,005° | 0,013° | 18 % | 352 rev/s² |
+| | C 200 rev/s² | 0,020° | 9 ms | 0,011° | 0,011° | **4 %** | 30 rev/s² |
+| Avance 900 mm/min | A actual | **0,847°** | **254 ms** | 0,005° | 0,013° | 21 % | **5.894 rev/s²** |
+| | C 50 rev/s² | 0,166° | 128 ms | 0,102° | 0,011° | 4 % | 61 rev/s² |
+| | C 200 rev/s² | **0,028°** | **37 ms** | 0,016° | 0,011° | **4 %** | 147 rev/s² |
+| Corte que frena la mesa 15 % | A actual | 0,015° | – | 0,005° | 0,013° | 19 % | 352 rev/s² |
+| | C 200 rev/s² | 0,020° | 9 ms | 0,010° | 0,012° | 9 % | 33 rev/s² |
+| Rápido 1385 y vuelta | A actual | **1,888°** | 375 ms | 0,008° | 0,013° | 26 % | 5.931 rev/s² |
+| | C 50 rev/s² | 0,412° | 190 ms | **0,315°** | 0,011° | 2 % | 99 rev/s² |
+| | C 200 rev/s² | **0,045°** | 103 ms | 0,023° | 0,011° | 2 % | 210 rev/s² |
+| Volante | A actual | 0,016° | – | 0,008° | – | – | 205 rev/s² |
+| | C 200 rev/s² | 0,020° | 12 ms | 0,008° | – | – | 43 rev/s² |
 
-### Mesa real: velocidad ±5 % a 10 Hz y ±20 µs de ruido en la regla
-
-| Micro | mm/min | Algoritmo | Error en corte | Rizado | Aceleración pedida |
-|---|---|---|---|---|---|
-| 2 | 300 | actual | 0,0102° | 37 % | 1.244 rev/s² |
-| 2 | 300 | feedforward | 0,0038° | 4 % | 18 rev/s² |
-| 16 | 600 | actual | 0,0079° | 84 % | 47.407 rev/s² |
-| 16 | 600 | feedforward | 0,0053° | 4 % | 236 rev/s² |
+El rizado del 4 % (9 % con la caída por carga) de C es el de la propia mesa: el divisor la copia.
 
 Lectura:
 
-- **Aceleración pedida.** El algoritmo actual pide al motor aceleraciones de miles de rev/s² en
-  cada paso, imposibles para un PAP. Se convierten en vibración, ruido y riesgo de perder pasos.
-  Seguramente esto es buena parte de lo que costó ajustar en la máquina.
-- **Rizado con feedforward.** Con mesa real, el 4 % de rizado del feedforward es el de la propia
-  mesa: el divisor la está copiando, que es lo correcto.
-- **Error al acelerar en vacío.** Baja de hasta 0,36° (micro 2) o 0,98° (micro 16) a menos de 0,02°.
-- **Limitaciones del banco.** El modelo es ideal en lo mecánico: no simula la inercia ni la
-  resonancia del motor. Las cifras comparan algoritmos, no garantizan el resultado en la máquina.
+- **El algoritmo actual va a tirones.** Pide aceleraciones de miles de rev/s² entre un paso y el
+  siguiente y, aun así, en un escalón de la mesa se queda **más atrás** y tarda más en recuperar.
+  Su rampa empieza muy suave (~740 pasos/s² a baja velocidad) y la pérdida se acumula ahí. Si el
+  motor no da esos picos, pierde pasos sin aviso.
+- **C, con una aceleración moderada (200 rev/s²), es mejor en todo:** retrasos 10–40 veces
+  menores, recuperación varias veces más rápida, giro constante en el corte y nunca pide más de
+  lo configurado.
+- **La aceleración configurada manda.** Con 50 rev/s² un paro brusco de la mesa a 1385 mm/min deja
+  al divisor 0,3° por delante, porque no puede frenar tan rápido. Es física: la solución es
+  configurar la aceleración real del motor, que se mide en la máquina (ver plan).
+- **Con mesa a velocidad constante los dos van a ~1 paso.** La ganancia de C está en la suavidad
+  y en las transiciones.
+- **Limitaciones del banco.** No simula la inercia ni la resonancia del motor. Las cifras comparan
+  algoritmos; la aceleración real hay que medirla.
 
-## 2. Más micropasos, pero solo con el algoritmo nuevo
+### Micropaso: mantener 2 (o probar 4)
 
-Con micropaso 2 el motor trabaja a medio paso: el par tiene mucho rizado y los paso a paso
-resuenan a velocidades medias. A 600 mm/min (1,2 °/mm) el motor va a 180 rpm, en plena zona
-típica de resonancia de media banda.
+Al subir el micropaso **cae el par incremental** de cada micropaso: par de paso completo × sin(90°/N).
 
-- Con **micropaso 8–16** el giro es mucho más suave y la resolución pasa de 0,01° a 0,00125°.
-- v3 ya lo soporta: genera hasta 40.000 pasos/s, y 400 rpm con micropaso 16 son 21.333 pasos/s.
-  v1 y v2 no podían, porque el tick fijo de 100 µs los limitaba a 5.000 pasos/s.
-- **Con el algoritmo actual, subir el micropaso empeora las cosas**: rizado del 84–95 % y
-  aceleraciones de decenas de miles de rev/s², porque cada pulso de regla añade ~5 pasos de golpe.
-  Primero el feedforward y después el micropaso.
+| Micropaso | Par incremental | Resolución |
+|---|---|---|
+| 2 | 71 % | 0,0100° |
+| 4 | 38 % | 0,0050° |
+| 8 | 20 % | 0,0025° |
+| 16 | 10 % | 0,00125° |
 
-## 3. La rampa debe ir en unidades físicas
+Con 16, la resolución extra es ficticia bajo carga: el rotor se queda atrás varios micropasos
+antes de vencer el rozamiento. La fluidez que buscas **la da el algoritmo C, no el micropaso**: con
+micropaso 2 ya gira a velocidad constante. Micropaso 4 es un compromiso razonable que se puede
+probar después. Con el algoritmo actual, subir el micropaso lo empeora.
 
-La rampa original (−20 µs por paso desde 3000 µs) está expresada en pasos. Al cambiar el micropaso
-cambia su significado:
+## 3. La aceleración del motor, en unidades físicas y medida en la máquina
 
-- Con micropaso 16, 3000 µs son 6 rpm de arranque.
-- Arriba, los mismos −20 µs suponen una aceleración enorme.
+La rampa original (−20 µs por paso desde 3000 µs) está expresada en pasos y cambia de significado
+con el micropaso. Propuesta: un parámetro **aceleración (rev/s²)**, más la velocidad máxima, que
+el firmware convierte a pasos.
 
-Propuesta: configurar **velocidad de arranque (rpm)** y **aceleración (rev/s²)** del motor, y que
-el firmware lo convierta a pasos según el micropaso. Esos dos números son los que se ajustan una
-vez en la máquina; luego sirven para cualquier micropaso.
+Para medirla, añadir una **prueba en el menú**: movimientos de ida y vuelta con aceleración
+creciente, comprobando con una marca o un reloj comparador que el divisor vuelve exactamente al
+cero. La aceleración a la que empieza a perder pasos es el límite; se configura el **50–60 %** de
+ese valor. Es la misma idea que el ajuste de aceleración en cualquier CNC con PAP.
 
 ## 4. Robustez de la regla (entorno real)
 
@@ -144,10 +184,23 @@ Un pulso perdido o inventado es un error **permanente** de sincronismo y de DRO.
 |---|---|---|---|---|
 | 1 | **Corregir la calculadora** (avance, diámetro exterior) y 4 decimales en grados/mm | Piezas correctas | Bajo | Bajo |
 | 2 | **Contador de errores de regla** con aviso | Diagnóstico de ruido | Bajo | Bajo |
-| 3 | **Seguimiento feedforward** en SYNC, **seleccionable desde el menú** (clásico / feedforward) para comparar en la máquina | **Muy alto** | Medio | Medio |
-| 4 | Rampa en **rpm de arranque + rev/s²** (menú) | Alto | Medio | Bajo |
-| 5 | **Micropaso 8–16** en el DM556S (después de 3 y 4) | Alto | Bajo | DIP + menú 6 |
-| 6 | DM556S: corriente en reposo completa, tensión, corriente | Medio | Bajo | Ninguno (hardware) |
+| 3 | **Prueba de aceleración** en el menú y parámetro **aceleración (rev/s²)** | Conocer el límite real del motor | Bajo | Bajo |
+| 4 | **Seguimiento C** (feedforward + recuperación de tiempo mínimo) en SYNC, **seleccionable desde el menú** (clásico / C) | **Muy alto** | Medio | Medio |
+| 5 | DM556S: corriente completa en reposo, tensión alta, corriente nominal | Medio | Bajo | Hardware |
+| 6 | Micropaso 4 (opcional, después de 4) | Bajo–medio | Bajo | DIP + menú 6 |
 
-El punto 3 va con selector para que puedas comparar los dos modos en la máquina sin reprogramar,
-y volver al clásico (el que ya conoces) si algo no te convence.
+El punto 4 va con selector para comparar los dos modos en la máquina sin reprogramar, y volver al
+clásico (el que ya conoces) si algo no convence. El 3 va antes porque C necesita saber la
+aceleración que aguanta tu motor.
+
+## Fuentes
+
+- Avances automáticos tipo AL-310: [ficha en Home Depot](https://www.homedepot.com/p/SKYSHALO-X-Axis-Power-Feed-for-Milling-Machine-0-in-Swing-Distance-0-200RPM-Adjustable-9-Speed-Drill-Press-with-1-5-8-in-AL-310SXCZDQ00000V1-S310/335248579),
+  [Busy Bee AL-500PX](https://www.busybeetools.com/products/power-feeder-for-milling-machines-al500px.html),
+  [Chronos ALSGS (mandos)](https://chronos.ltd.uk/product/alsgs-power-feed-attachment-for-milling-machines-x-axis-240-v/),
+  [Model Engineer: experiencia de usuarios](https://www.model-engineer.co.uk/?p=811533),
+  [Hobby-Machinist: velocidad mínima](https://www.hobby-machinist.com/threads/thirsty-again-double-pots.111514/),
+  [Penn Tool: avances servo](https://www.penntoolco.com/servo-power-milling-table-feeds).
+- Par incremental por micropaso: [Monolithic Power, "Why microstepping isn't as good as you think"](https://media.monolithicpower.com/mps_cms_document/w/h/why_microstepping_isnt_as_good_as_you_think_r1.0.pdf),
+  [Machine Design, "Microstepping myths"](https://machinedesign.com/archive/microstepping-myths),
+  [Wevolver](https://www.wevolver.com/article/microstepping-explained-full-step-half-step-microstep).
