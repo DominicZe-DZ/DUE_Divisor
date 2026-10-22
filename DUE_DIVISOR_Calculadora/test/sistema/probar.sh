@@ -8,7 +8,7 @@ g++ -std=c++17 -O2 -pthread -Wall -Wno-unused-function -Wno-unused-variable \
     -Istubs -o sistema sistema.cpp
 TMP=$(mktemp -d)
 ESC=("$@")
-[ ${#ESC[@]} -eq 0 ] && ESC=(memoria reinicio calculadora sync_suave sync_clasico transiciones backlash_inv manual seguridad prueba_acel ruido avisos)
+[ ${#ESC[@]} -eq 0 ] && ESC=(memoria reinicio calculadora sync_suave sync_clasico transiciones respuesta backlash_inv manual seguridad prueba_acel ruido avisos)
 total=0; mal=0
 for e in "${ESC[@]}"; do
   total=$((total+1))

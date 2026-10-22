@@ -69,7 +69,8 @@ const float    CONTROL_DT       = 0.0005f;          // s
 const float    F_RELOJ          = 84000000.0f;      // DWT->CYCCNT: reloj de CPU (marca de tiempo de cada flanco)
 const float    S_POR_CICLO      = 1.0f / F_RELOJ;   // (multiplicar es mucho más barato que dividir sin FPU)
 #ifndef KP_SUAVE
-#define KP_SUAVE 40.0f                              // 1/s: corrige un error pequeño en ~25 ms
+#define KP_SUAVE 120.0f   // 1/s: corrige un error pequeño en ~8 ms. Probado 40-200 en el banco:
+                          // más alto = arranque y parada más rápidos, pero pasa más ruido de regla
 #endif
 const float    FRAC_ACEL_CORR   = 0.8f;             // parte de la aceleración que se usa para recuperar
 const int64_t  UN_PASO          = (int64_t)F_TIMER * 256;   // unidad de la fase del generador

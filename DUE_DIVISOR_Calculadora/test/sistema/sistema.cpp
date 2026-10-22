@@ -751,6 +751,65 @@ static void e_avisos() {
   mesa.consigna = 0; esperar(0.5);
 }
 
+// --- Respuesta al arranque y a la parada de la palanca (uso típico) ---
+static void e_respuesta() {
+  memset(flashSimulada, 0xFF, sizeof(flashSimulada));
+  arrancar();
+  menu(2); motorModo(); motorSalir();
+  menu(3);
+  printf("\nPalanca ON (la mesa llega a la velocidad en ~50 ms) ... 2 s ... palanca OFF (para en ~50 ms)\n");
+  printf("%-6s %-6s %-6s | %-28s | %-40s\n", "°/mm", "mm/min", "acel", "ARRANQUE", "PARADA");
+  printf("%-6s %-6s %-6s | %9s %9s %8s | %9s %9s %9s %8s\n", "", "", "r/s²", "retraso°", "sincr.ms", "mm mesa", "pasado°", "quieto ms", "reposo°", "retroc.");
+  int retrocesos = 0; double peorSincr = 0, peorPasado = 0, peorQuieto = 0;
+  for (float gmm : {0.6532f, 2.0f})
+    for (double v : {100.0, 200.0})
+      for (float acel : {50.0f, 100.0f, 150.0f, 300.0f}) {
+        if (syncActive) syncBoton();
+        fijar(gmm, 400, acel, 2, 90);
+        syncBoton(); alinearMedida();
+        double tol = 1.0 + kUsuario() / 2, gp = gradosPorPaso;
+        // ARRANQUE
+        mesa.rizado = 0.05; mesa.consigna = v / 60.0;
+        double t0 = segundos(), x0 = mesa.x, ultimoMal = t0, retraso = 0;
+        while (segundos() - t0 < 2.0) {
+          esperar(0.001);
+          double e = std::fabs(errorActual());
+          retraso = std::max(retraso, e);
+          if (e > tol) ultimoMal = segundos();
+        }
+        double sincr = ultimoMal - t0;
+        double mmSincr = (ultimoMal - t0 < 0.002) ? 0 : v / 60.0 * std::max(0.0, sincr - 0.03);
+        // PARADA
+        long dir0 = cambiosDIR, pos0 = pasosFisicosAcum;
+        mesa.consigna = 0;
+        double t1 = segundos(), pasado = 0, ultMov = t1;
+        long ultPos = pasosFisicosAcum;
+        while (segundos() - t1 < 1.0) {
+          esperar(0.001);
+          double e = errorActual() * (syncDirRight ? 1 : -1);    // > 0: el divisor por delante
+          pasado = std::max(pasado, e);
+          if (pasosFisicosAcum != ultPos) { ultPos = pasosFisicosAcum; ultMov = segundos(); }
+        }
+        long retro = cambiosDIR - dir0;
+        // frenada física del motor (v²/2a) mayor que una lectura + medio paso: pasarse y volver es inevitable
+        double vPasos = v / 60.0 * PULSOS_POR_MM * kUsuario();
+        bool fisico = vPasos * vPasos / (2 * acelPasosS2) > kUsuario() + 0.5;
+        if (retro && !fisico) retrocesos++;
+        peorSincr = std::max(peorSincr, sincr); peorPasado = std::max(peorPasado, pasado * gp);
+        peorQuieto = std::max(peorQuieto, ultMov - t1);
+        printf("%-6.4f %-6.0f %-6.0f | %8.4f° %9.0f %8.2f | %8.4f° %9.0f %8.4f° %8s\n", gmm, v, acel,
+               retraso * gp, sincr * 1000, mmSincr, std::max(0.0, pasado) * gp, (ultMov - t1) * 1000,
+               std::fabs(errorActual()) * gp, retro ? (fisico ? "sí (física)" : "SI") : "no");
+        (void)pos0; (void)x0;
+      }
+  if (syncActive) syncBoton();
+  printf("\n");
+  check(retrocesos == 0, fmt("el motor no retrocede al parar salvo frenada física > 1 lectura (%d evitables)", retrocesos));
+  check(peorSincr <= 0.15, fmt("sincroniza en <= 150 ms tras la palanca con cualquier aceleración (peor %.0f ms)", peorSincr * 1000));
+  printf("        peor adelanto al parar: %.4f°; el motor queda quieto <= %.0f ms después de la mesa\n", peorPasado, peorQuieto * 1000);
+  tiemposDriver();
+}
+
 struct Escenario { const char* nombre; void (*fn)(); const char* desc; };
 static const Escenario ESCENARIOS[] = {
   {"memoria",      e_memoria,      "primer arranque, configurar todo desde la pantalla, desgaste de flash"},
@@ -765,6 +824,7 @@ static const Escenario ESCENARIOS[] = {
   {"prueba_acel",  e_prueba_acel,  "prueba de aceleración del menú Motor"},
   {"ruido",        e_ruido,        "regla con ruido: contador y aviso"},
   {"avisos",       e_avisos,       "aviso de seguimiento en arranque brusco"},
+  {"respuesta",    e_respuesta,    "arranque y parada de la palanca: uso típico con varias aceleraciones"},
 };
 
 int main(int argc, char** argv) {

@@ -13,7 +13,7 @@ en el divisor. **Prioridad 1: que el divisor siga a la regla.**
 | `dad7172` | v1 original | **Probada en máquina** |
 | `bbbaf33` | v2: objetivo SYNC en la ISR de la regla, punto fijo, registros PIO | Sin probar |
 | `88341f6` | v3: núcleo de tiempo real separado (`nucleo.h`), un solo generador de pasos | Sin probar en máquina |
-| v4 (rama `v4-seguimiento-suave`) | Seguimiento SUAVE seleccionable, calculadora corregida, aceleración configurable, errores de regla | Sin probar en máquina; compilada para el Due y probada en PC con el sketch real (12 escenarios, 94 comprobaciones) |
+| v4 (rama `v4-seguimiento-suave`) | Seguimiento SUAVE seleccionable, calculadora corregida, aceleración configurable, errores de regla | Sin probar en máquina; compilada para el Due y probada en PC con el sketch real (13 escenarios, 98 comprobaciones) |
 
 ---
 
@@ -69,6 +69,11 @@ motor parado; si no, la pantalla avisa.
                                            el paso al pasar por medio paso (redondeo)
 ```
 
+Corrección de posición: `Kp = 120 /s` (en `nucleo.h`). Probado de 40 a 200 en el banco: más alto
+da arranque y parada más rápidos, pero deja pasar más ruido de la regla; 120 saca casi toda la
+mejora (a 2 °/mm y 200 mm/min: sincroniza en 24 ms en vez de 60 y se pasa 0,012° al parar en vez
+de 0,028°).
+
 `controlSuave()` es la única parte con `float`. Está estimado en unos 3.400 ciclos por tick
 (~6–8 % de CPU) por recuento de operaciones del código ARM; **no está medido en el Due**.
 
@@ -106,6 +111,7 @@ cd DUE_DIVISOR_Calculadora/test/sistema && ./probar.sh     # g++ y python3
 | memoria / reinicio | Flash vacía → valores por defecto; configurar todo desde la pantalla; "apagar y encender"; OK sin cambios no escribe; EXIT; > 360 rechazado |
 | calculadora | z30 mn2 β20° → 0,6532 °/mm, 551,1 mm/vuelta, Ø ext 67,851; β = 0 |
 | sync_suave / sync_clasico | Uso real: helicoidales de 0,1 – 6 °/mm × 50 – 200 mm/min × DER/IZQ, más un caso a propósito por encima de la capacidad del motor (aviso) |
+| respuesta | Arranque y parada de la palanca a 0,65 y 2 °/mm, 100 y 200 mm/min, con 50 / 100 / 150 / 300 rev/s²: retraso, tiempo hasta sincronizar, adelanto al parar, tiempo hasta quedarse quieto, retroceso |
 | transiciones | Rápido 1385 en vacío ida y vuelta; mando de velocidad girado en pleno corte; **palanca OFF a mitad de pasada y ON otra vez** (sin retroceso y corte correcto al reanudar); caída por carga; volante |
 | backlash_inv | Holgura de 12 pasos ida y vuelta; inversión automática cada 10 mm |
 | manual | Flechas en los dos modos; pulsación larga |
