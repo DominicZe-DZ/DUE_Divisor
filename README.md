@@ -13,7 +13,7 @@ en el divisor. **Prioridad 1: que el divisor siga a la regla.**
 | `dad7172` | v1 original | **Probada en máquina** |
 | `bbbaf33` | v2: objetivo SYNC en la ISR de la regla, punto fijo, registros PIO | Sin probar |
 | `88341f6` | v3: núcleo de tiempo real separado (`nucleo.h`), un solo generador de pasos | Sin probar en máquina |
-| v4 (rama `v4-seguimiento-suave`) | Seguimiento SUAVE seleccionable, calculadora corregida, aceleración configurable, errores de regla | Sin probar en máquina; compilada para el Due y probada en PC con el sketch real (12 escenarios, 89 comprobaciones) |
+| v4 (rama `v4-seguimiento-suave`) | Seguimiento SUAVE seleccionable, calculadora corregida, aceleración configurable, errores de regla | Sin probar en máquina; compilada para el Due y probada en PC con el sketch real (12 escenarios, 94 comprobaciones) |
 
 ---
 
@@ -82,6 +82,7 @@ motor parado; si no, la pantalla avisa.
 | Al activar SYNC, desfase de 0 a 1 lectura de regla (siempre por delante) | v1 | El primer flanco cuenta media lectura: queda centrado (±0,5) |
 | (SUAVE, durante el desarrollo) el lazo usaba la fase del generador con hasta 1 ms de retraso | – | Se proyecta al instante actual |
 | (SUAVE, durante el desarrollo) la parada final superaba la aceleración configurada | – | El asentamiento mira la velocidad de antes del tick |
+| (SUAVE, durante el desarrollo) al pararse la mesa el motor daba unos pasos atrás (la estimación de velocidad iba por detrás al frenar y el objetivo volvía a la última lectura), lo que metía la holgura del sinfín al reanudar | – | Estimación sobre 4 lecturas / 2 ms; si el motor está dentro de la última lectura (+ medio paso), espera en vez de retroceder |
 
 ### Banco de pruebas del sistema (`test/sistema/`)
 
@@ -104,8 +105,8 @@ cd DUE_DIVISOR_Calculadora/test/sistema && ./probar.sh     # g++ y python3
 |---|---|
 | memoria / reinicio | Flash vacía → valores por defecto; configurar todo desde la pantalla; "apagar y encender"; OK sin cambios no escribe; EXIT; > 360 rechazado |
 | calculadora | z30 mn2 β20° → 0,6532 °/mm, 551,1 mm/vuelta, Ø ext 67,851; β = 0 |
-| sync_suave / sync_clasico | 4 ángulos (0,25 – 3 °/mm) × 4 velocidades (100 – 900 mm/min) × DER/IZQ |
-| transiciones | Rápido 1385 ida y vuelta; mando de velocidad girado en pleno corte; caída por carga; volante |
+| sync_suave / sync_clasico | Uso real: helicoidales de 0,1 – 6 °/mm × 50 – 200 mm/min × DER/IZQ, más un caso a propósito por encima de la capacidad del motor (aviso) |
+| transiciones | Rápido 1385 en vacío ida y vuelta; mando de velocidad girado en pleno corte; **palanca OFF a mitad de pasada y ON otra vez** (sin retroceso y corte correcto al reanudar); caída por carga; volante |
 | backlash_inv | Holgura de 12 pasos ida y vuelta; inversión automática cada 10 mm |
 | manual | Flechas en los dos modos; pulsación larga |
 | seguridad | Cambio de modo bloqueado con SYNC o con el motor en marcha; grados/mm cambiado con SYNC y mesa en marcha; SYNC apagado a 600 mm/min |
@@ -113,16 +114,20 @@ cd DUE_DIVISOR_Calculadora/test/sistema && ./probar.sh     # g++ y python3
 | ruido | Flancos perdidos → contador y aviso; Reset lo borra |
 | avisos | Aviso rojo en arranque brusco, sin aviso amarillo |
 
-Resultados (micropaso 2, reducción 90, aceleración 150 rev/s², mesa con ±5 % de rizado):
+Resultados en el uso real (0,1 – 6 °/mm, 50 – 200 mm/min; micropaso 2, reducción 90,
+aceleración 150 rev/s², mesa con ±5 % de rizado):
 
 | | CLÁSICO | SUAVE |
 |---|---|---|
-| Tiempo hasta sincronizar tras la palanca | 0,2–0,35 s (≤ 5 mm de mesa) con ≤ 0,65 °/mm; con 1,5–3 °/mm no llega a estabilizarse (oscila ±2–3 pasos) | **≤ 130 ms (≤ 1,7 mm)** |
-| Error en el corte (vs. posición verdadera de la mesa) | hasta 0,029° | **≤ 0,013°** (1 paso + media lectura de regla) |
-| Rizado de velocidad del divisor | 3–48 % | **≈ 4 %** (el de la mesa) |
-| Aceleración pedida al motor | hasta ~1.500 rev/s² | ≤ 40 rev/s² en SYNC; ≤ 150 (lo configurado) en manual |
+| Tiempo hasta sincronizar tras la palanca | 0–0,4 s; a 6 °/mm y 150–200 mm/min no llega a estabilizarse | **≤ 130 ms (≤ 0,4 mm de mesa)** |
+| Error en el corte (vs. posición verdadera de la mesa) | hasta 0,039° | **≤ 0,021°** (≤ 0,007° hasta 0,65 °/mm) |
+| Rizado de velocidad del divisor | hasta 71 % (a 6 °/mm) | **≤ 4,6 %** (el de la mesa) |
+| Aceleración pedida al motor | hasta ~1.450 rev/s² | ≤ 40 rev/s² en SYNC; ≤ 150 (lo configurado) en manual |
+| Al parar la mesa | – | No retrocede (salvo a 6 °/mm y ≥ 100 mm/min con 150 rev/s², donde la frenada del motor supera una lectura de regla); en reposo queda a ≤ 2 lecturas + 1 paso, y al reanudar corrige |
 | Volante (tirones e inversiones) | – | ≤ 0,016° |
-| Rápido 1385 mm/min | – | ≤ 0,0075° estable, en su sitio al volver |
+
+El **avance máximo** depende de los grados/mm: 1600 / (°/mm) mm/min con 400 rpm y reducción 90
+(533 mm/min a 3 °/mm, 266 a 6 °/mm). La pantalla SYNC lo muestra.
 
 **Limitaciones:** el banco no simula la inercia ni la resonancia del motor, ni el ruido real del
 táctil. Compara algoritmos y prueba la lógica completa del firmware; la última palabra la tiene

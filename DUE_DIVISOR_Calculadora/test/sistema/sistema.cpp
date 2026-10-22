@@ -103,7 +103,8 @@ void pinStep(bool alto) {
   }
   pStep = alto;
 }
-void pinDir(bool alto) { if (alto != pDir) tCambioDir = t; pDir = alto; }
+static long cambiosDIR = 0;
+void pinDir(bool alto) { if (alto != pDir) { tCambioDir = t; cambiosDIR++; } pDir = alto; }
 
 // Un microsegundo de mesa + regla
 static void pasoMesa() {
@@ -316,6 +317,7 @@ static void fijar(float gmm, float rpm, float acel, float micro, float red) {
 
 // Pasada de avance automático: palanca ON, corte a velocidad constante, palanca OFF
 static bool avisoRojoVisto = false;
+static long retrocesosParada = 0;     // cambios de sentido del motor al pararse la mesa (no debería haber)
 static double recuperacion = 0, recorridoRecup = 0;   // tiempo y mm de mesa hasta ir sincronizado
 static Medida pasadaAvance(double mmMin, double tCorte, double rizado = 0.05) {
   mesa.rizado = rizado;
@@ -336,10 +338,12 @@ static Medida pasadaAvance(double mmMin, double tCorte, double rizado = 0.05) {
   avisoRojoVisto = false;
   for (int i = 0; i < (int)(tCorte / 0.05); i++) { esperar(0.05); avisoRojoVisto |= visible("SEGUIMIENTO PERDIDO"); }
   Medida m = terminarMedida();
+  long dirAntes = cambiosDIR;
   mesa.consigna = 0;
   // espera a que recupere (como mucho 5 s: si iba saturado puede llevar mucho retraso)
   for (int i = 0; i < 50; i++) { esperar(0.1); if (i >= 3 && std::fabs(errorActual()) <= 1.0 + kUsuario() / 2) break; }
   m.errFinal = std::fabs(errorActual());
+  retrocesosParada = cambiosDIR - dirAntes;
   return m;
 }
 
@@ -441,9 +445,18 @@ static void barridoSync(bool suave) {
   double peorCorte = 0, peorFinal = 0, peorAcel = 0, peorRizado = 0;
   int saturados = 0, saturadosConAviso = 0;
   double peorRecup = 0, peorRecorrido = 0;
-  for (float gmm : {0.25f, 0.6532f, 1.5f, 3.0f})
-    for (double v : {100.0, 300.0, 600.0, 900.0})
+  int retrocesosEvitables = 0, retrocesosFisicos = 0;
+  // Uso real: helicoidales de 0,1 a 6 °/mm (avance de hélice ~60..3500 mm/vuelta)
+  // a 50-200 mm/min. Más un caso a propósito por encima de la capacidad del motor
+  // (6 °/mm a 400 mm/min > 266 mm/min de avance máximo) para comprobar el aviso.
+  struct Caso { float gmm; double v; };
+  std::vector<Caso> casos;
+  for (float gmm : {0.1f, 0.6532f, 2.0f, 6.0f})
+    for (double v : {50.0, 100.0, 150.0, 200.0}) casos.push_back({gmm, v});
+  casos.push_back({6.0f, 400.0});
+  for (const Caso& c : casos)
       for (int der = 1; der >= 0; der--) {
+        const float gmm = c.gmm; const double v = c.v;
         if (syncActive) syncBoton();
         if ((bool)der != syncDirRight) { syncSalir(); botonDerIzq(); menu(3); }
         fijar(gmm, 400, 150, 2, 90);
@@ -451,19 +464,28 @@ static void barridoSync(bool suave) {
         alinearMedida();
         // ¿Cabe en el motor? pasos/s necesarios a la velocidad máxima de la mesa (con rizado)
         bool satura = v / 60.0 * 1.05 * PULSOS_POR_MM * kUsuario() > velMaxPasosS;
-        Medida m = pasadaAvance(v, 1.5);
+        Medida m = pasadaAvance(v, 3.0);
         double gp = gradosPorPaso, tol = 1.0 + kUsuario() / 2;   // 1 paso + media lectura de regla
-        printf("%-8.4f %-6.0f %-4s %4.0f ms %4.1f mm %9.4f° %8.4f° %7.1f%% %8.0f r/s²%s\n", gmm, v, der ? "DER" : "IZQ",
+        // Si la mesa se para en seco, el motor necesita v²/2a pasos para frenar: si es
+        // más de una lectura + medio paso, pasarse y volver es física, no un fallo.
+        double vPasos = v / 60.0 * PULSOS_POR_MM * kUsuario();
+        bool fisico = vPasos * vPasos / (2 * acelPasosS2) > kUsuario() + 0.5;
+        if (!satura) { if (retrocesosParada && !fisico) retrocesosEvitables++; if (retrocesosParada && fisico) retrocesosFisicos++; }
+        printf("%-8.4f %-6.0f %-4s %4.0f ms %4.1f mm %9.4f° %8.4f° %7.1f%% %8.0f r/s² %s%s\n", gmm, v, der ? "DER" : "IZQ",
                recuperacion * 1000, recorridoRecup, m.errMax * gp, m.errFinal * gp, m.rizado * 100, m.acelMax,
+               retrocesosParada ? (fisico ? "retrocede (frenada > 1 lectura: física)" : "RETROCEDE AL PARAR") : "",
                satura ? "  FUERA DE CAPACIDAD (aviso)" : "");
         if (satura) { saturados++; if (avisoRojoVisto) saturadosConAviso++; }
         else {
           peorRecup = std::max(peorRecup, recuperacion); peorRecorrido = std::max(peorRecorrido, recorridoRecup);
           peorCorte = std::max(peorCorte, m.errMax / tol);
           peorAcel = std::max(peorAcel, m.acelMax);
-          if (v >= 300) peorRizado = std::max(peorRizado, m.rizado);
+          peorRizado = std::max(peorRizado, m.rizado);
         }
-        peorFinal = std::max(peorFinal, m.errFinal / tol);
+        // En reposo: la mesa está en algún punto de la última lectura (el firmware no
+        // puede saber cuál), el motor se queda donde está si cabe en ese tramo (no
+        // retrocede por la holgura) y está el ±0,5 lectura del arranque: 2 lecturas + 1 paso
+        peorFinal = std::max(peorFinal, m.errFinal / (1.0 + 2.0 * kUsuario()));
       }
   if (syncActive) syncBoton();
   printf("\n");
@@ -473,13 +495,14 @@ static void barridoSync(bool suave) {
   else printf("        error en el corte (CLÁSICO, informativo): hasta %.2f veces la tolerancia del SUAVE\n", peorCorte);
   if (suave) {
     check(peorAcel <= 150 * 1.1, fmt("nunca pide más de la aceleración configurada (150 rev/s²; peor %.0f)", peorAcel));
-    check(peorRizado <= 0.12, fmt("rizado <= 12 %% a 300-900 mm/min (la mesa tiene ±5 %%; peor %.1f %%)", peorRizado * 100));
+    check(peorRizado <= 0.12, fmt("rizado de velocidad <= 12 %% (la mesa tiene ±5 %%; peor %.1f %%)", peorRizado * 100));
   } else {
     printf("        aceleración máx. pedida en CLÁSICO: %.0f rev/s², rizado %.1f %%\n", peorAcel, peorRizado * 100);
   }
   check(saturados > 0 && saturadosConAviso == saturados,
         fmt("fuera de capacidad del motor: aviso rojo en todos (%d de %d)", saturadosConAviso, saturados));
-  check(peorFinal <= 1.0, fmt("al parar, el divisor recupera y queda en su sitio (peor %.2f de la tolerancia)", peorFinal));
+  check(peorFinal <= 1.0, fmt("en reposo, el divisor queda a <= 2 lecturas de regla + 1 paso de la mesa (peor %.2f de esa cota)", peorFinal));
+  if (suave) check(retrocesosEvitables == 0, fmt("no retrocede al parar la mesa (salvo frenada física > 1 lectura: %d casos)", retrocesosFisicos));
   tiemposDriver();
 }
 static void e_sync_suave()   { barridoSync(true); }
@@ -498,7 +521,7 @@ static void e_transiciones() {
   empezarMedida(); esperar(1.0); Medida m = terminarMedida();
   check(m.errMax <= 1.5, fmt("en rápido estable sigue a <= 1,5 pasos (%.2f)", m.errMax));
   mesa.consigna = -1385 / 60.0; esperar(1.5); mesa.consigna = 0; esperar(0.5);
-  check(std::fabs(errorActual()) <= 1.0, fmt("tras ida y vuelta, en su sitio (%.2f pasos)", std::fabs(errorActual())));
+  check(std::fabs(errorActual()) <= 1.0 + 2.0 * kUsuario(), fmt("tras ida y vuelta, en reposo a <= 2 lecturas + 1 paso (%.2f pasos)", std::fabs(errorActual())));
 
   printf("\n== Mando de velocidad girado en pleno corte: 300 -> 600 -> 200 mm/min ==\n");
   mesa.consigna = 300 / 60.0; esperar(0.3);
@@ -509,6 +532,25 @@ static void e_transiciones() {
   m = terminarMedida();
   check(m.errMax <= 3.0, fmt("cambios de velocidad: error máx. %.2f pasos (%.3f°)", m.errMax, m.errMax * gradosPorPaso));
   check(m.acelMax <= 150 * 1.3, fmt("aceleración pedida %.0f rev/s² (límite 150)", m.acelMax));
+
+  printf("\n== Palanca OFF en mitad de la pasada y ON otra vez (SYNC sigue activo) ==\n");
+  for (float gmm : {0.6532f, 2.0f}) {
+    fijar(gmm, 400, 150, 2, 90);
+    syncBoton(); syncBoton();                  // reengancha con la nueva relación
+    alinearMedida();
+    mesa.rizado = 0.05; mesa.consigna = 100 / 60.0; esperar(1.0);
+    long dirAntes = cambiosDIR;
+    mesa.consigna = 0; esperar(1.0);
+    long retro = cambiosDIR - dirAntes;
+    mesa.consigna = 100 / 60.0; esperar(0.3);
+    empezarMedida(); esperar(1.0); m = terminarMedida();
+    double tol = 1.0 + kUsuario() / 2;
+    check(retro == 0, fmt("%.4f °/mm: el motor no retrocede al parar (%ld cambios de DIR)", gmm, retro));
+    check(m.errMax <= tol, fmt("%.4f °/mm: al reanudar, error en el corte %.2f pasos (tolerancia %.2f)", gmm, m.errMax, tol));
+    mesa.consigna = 0; esperar(0.5);
+  }
+  fijar(0.6532f, 400, 150, 2, 90);
+  syncBoton(); syncBoton(); alinearMedida();
 
   printf("\n== Carga del corte: la mesa cae un 15 %% de golpe y se recupera ==\n");
   empezarMedida();
@@ -528,7 +570,7 @@ static void e_transiciones() {
   esperar(0.4);
   m = terminarMedida();
   check(m.errMax <= 4.0, fmt("volante: error máx. %.2f pasos (%.3f°)", m.errMax, m.errMax * gradosPorPaso));
-  check(m.errFinal <= 1.0, fmt("volante: al soltar, en su sitio (%.2f pasos)", m.errFinal));
+  check(m.errFinal <= 1.0 + 2.0 * kUsuario(), fmt("volante: al soltar, en reposo a <= 2 lecturas + 1 paso (%.2f pasos)", m.errFinal));
   mesa.tau = 0.015;
   tiemposDriver();
 }
@@ -714,7 +756,7 @@ static const Escenario ESCENARIOS[] = {
   {"memoria",      e_memoria,      "primer arranque, configurar todo desde la pantalla, desgaste de flash"},
   {"reinicio",     e_reinicio,     "apagar y encender: todo se recupera de la flash"},
   {"calculadora",  e_calculadora,  "calculadora helicoidal corregida y dientes rectos"},
-  {"sync_suave",   e_sync_suave,   "SUAVE: 4 ángulos x 4 velocidades x DER/IZQ con avance automático"},
+  {"sync_suave",   e_sync_suave,   "SUAVE: 0,1-6 °/mm x 50-200 mm/min x DER/IZQ con avance automático"},
   {"sync_clasico", e_sync_clasico, "CLÁSICO: el mismo barrido (comparación y regresión)"},
   {"transiciones", e_transiciones, "rápido, cambios de velocidad en el corte, carga, volante"},
   {"backlash_inv", e_backlash_inv, "backlash e inversión automática cada X mm"},

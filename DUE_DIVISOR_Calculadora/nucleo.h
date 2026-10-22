@@ -75,11 +75,16 @@ const float    FRAC_ACEL_CORR   = 0.8f;             // parte de la aceleración 
 const int64_t  UN_PASO          = (int64_t)F_TIMER * 256;   // unidad de la fase del generador
 const uint32_t ESPERA_MAX_TICKS = 1000 * TICKS_US;  // el generador revisa la velocidad al menos cada 1 ms
 // Estimación de la velocidad de la regla: pendiente entre flancos, sobre al menos
-// 8 flancos y 4 ms (ruido) y como mucho 50 ms (retraso). Sin flancos en 20 ms
+// 4 flancos y 2 ms (ruido) y como mucho 50 ms (retraso: con más flancos, al
+// frenar la mesa la estimación va por detrás y el motor se adelanta). Sin flancos en 20 ms
 // (o en 3 intervalos) la mesa se da por parada.
 const uint8_t  HIST_N           = 64;               // potencia de 2
-const long     VEL_MIN_FLANCOS  = 8;
-const float    VEL_MIN_S        = 0.004f;
+#ifndef VEL_MIN_FLANCOS
+#define VEL_MIN_FLANCOS 4
+#endif
+#ifndef VEL_MIN_S
+#define VEL_MIN_S 0.002f
+#endif
 const float    VEL_MAX_S        = 0.050f;
 const float    PARADA_S         = 0.020f;
 
@@ -524,6 +529,27 @@ void controlSuave() {
     objetivo += k * avance;
   }
 
+  // Sentido (lógico) del último movimiento de la regla
+  static int8_t dirRegl = 0;
+  if (!sync) dirRegl = 0;
+  else if (vp > 0) dirRegl = 1;
+  else if (vp < 0) dirRegl = -1;
+
+  // Mesa parada tras moverse: está en algún punto entre la última lectura y la
+  // siguiente (en el sentido en que iba). Si el motor ya está en ese tramo (más
+  // medio paso, porque el motor solo puede estar en pasos enteros), se queda
+  // donde está: no retrocede por la holgura del sinfín. Si se ha quedado atrás,
+  // va a la mitad del tramo; si se ha pasado, vuelve al final del tramo.
+  const float margen = k + 0.5f;                                // una lectura + medio paso
+  if (sync && vp == 0 && dirRegl != 0) {
+    float pos = (float)dados;
+    float desde = objetivo;
+    float dentro = (pos - desde) * dirRegl;                      // avance desde la última lectura
+    if (dentro < 0)           objetivo = desde + 0.5f * k * dirRegl;
+    else if (dentro > margen) objetivo = desde + margen * dirRegl;
+    else                      objetivo = pos;
+  }
+
   // Error: en marcha con la posición interpolada (paso + fase, fase en
   // [-0,5, 0,5)); parado, con la física, para acabar en el paso más cercano
   float posFis = (float)fase * (1.0f / (float)UN_PASO);        // fracción de paso física
@@ -543,7 +569,11 @@ void controlSuave() {
   if (corr * corr > dosAE) corr = sqrtf(dosAE);
   if (err < 0) corr = -corr;
 
-  float deseada = s * (k * vp + corr);                         // física
+  float deseadaLog = k * vp + corr;
+  // Por delante menos de una lectura de regla en el sentido de la marcha: la mesa
+  // puede estar ahí (la regla no lo distingue). Esperar en vez de retroceder.
+  if (sync && dirRegl != 0 && deseadaLog * dirRegl < 0 && -err * dirRegl < margen) deseadaLog = 0;
+  float deseada = s * deseadaLog;                              // física
   if (deseada >  vmax) deseada =  vmax;
   if (deseada < -vmax) deseada = -vmax;
   float dmax = acel * CONTROL_DT;
